@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+    <PropertyGroup>
+        <TargetFramework>net11.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Version>1.0</Version>
+        <ServerGarbageCollection>false</ServerGarbageCollection>
+        <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+        <DebugType>embedded</DebugType>
+        <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+        <AssemblyTitle>KakeRank</AssemblyTitle>
+        <Product>KakeRank</Product>
+        <Company>poolfullofmilk</Company>
+        <UserSecretsId>kakerank-bot</UserSecretsId>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(Configuration)' == 'Debug'">
+        <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="11.0.0">
+            <PrivateAssets>all</PrivateAssets>
+            <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+        </PackageReference>
+    </ItemGroup>
+    <ItemGroup>
+        <ProjectReference Include="..\KakeRank.Data\KakeRank.Data.csproj" />
+        <ProjectReference Include="..\KakeRank.Services\KakeRank.Services.csproj" />
+    </ItemGroup>
+</Project>

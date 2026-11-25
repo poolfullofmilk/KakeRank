@@ -1,0 +1,583 @@
+using System.Threading.Channels;
+using KakeRank.Data;
+using KakeRank.Data.Helpers;
+using KakeRank.Data.Models;
+using KakeRank.Data.ViewModels;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+
+namespace KakeRank.Services.Mudae;
+
+public sealed class RollWatcher(
+    IDbContextFactory<KakeRankContext> contextFactory,
+    ILogger logger,
+    TimeProvider time,
+    Func<ulong, string, Task> reply
+)
+{
+    public const int BigMissKakera = 500;
+
+    // Mudae Gives 45 s To Claim, Replays Get Extra
+    private static readonly TimeSpan s_claimWindow = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan s_replayGrace = TimeSpan.FromSeconds(5);
+
+    // Prefix Rolls Are Answered In Order, Older Ones Dropped
+    private static readonly TimeSpan s_commandAge = TimeSpan.FromSeconds(15);
+
+    // Mudae Answers Within Seconds, An Older Command Was Ignored
+    private static readonly TimeSpan s_staleCommand = TimeSpan.FromSeconds(2);
+
+    // Waiting For The Writer Checks This Often
+    private static readonly TimeSpan s_savedPoll = TimeSpan.FromMilliseconds(200);
+
+    // One Shoutout Per Batch, Its Biggest Miss, Then A Rest
+    private static readonly TimeSpan s_roastQuiet = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_roastCooldown = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan s_roastAge = TimeSpan.FromMinutes(2);
+
+    // History Restarts A Little Before The Last Saved Message
+    private static readonly TimeSpan s_resumeContext = TimeSpan.FromMinutes(2);
+    private const int BatchSize = 200;
+    private const int ProgressEvery = 10_000;
+
+    private static readonly string[] s_roasts =
+    [
+        "💀 **{0}** ({1}) walked away unclaimed",
+        "🫠 Nobody wanted **{0}** ({1})",
+        "😴 Everyone slept on **{0}** ({1})",
+        "📉 **{0}** ({1}) left unclaimed, tragic",
+    ];
+
+    private readonly Lock _gate = new();
+    private readonly List<(string Player, DateTimeOffset SentAt)> _rollCommands = [];
+    private readonly Dictionary<ulong, Roll> _openRolls = [];
+    private readonly HashSet<ulong> _imported = [];
+    private readonly Channel<object> _rows = Channel.CreateUnbounded<object>(
+        new UnboundedChannelOptions { SingleReader = true }
+    );
+    private List<(DiscordMessage Message, bool IsEdit)>? _held;
+    private int _unsaved;
+    private Roll? _worstMiss;
+    private int _missVersion;
+    private DateTimeOffset _lastRoastAt = DateTimeOffset.MinValue;
+
+    public void HoldLive()
+    {
+        // Live Messages Wait While History Is Read
+        lock (_gate)
+        {
+            _held ??= [];
+        }
+    }
+
+    public void OnMessage(DiscordMessage message, CancellationToken cancellationToken)
+    {
+        if (!Held(message, isEdit: false) && RollOf(message) is { } roll)
+        {
+            Open(roll, cancellationToken);
+        }
+    }
+
+    public void OnEdit(DiscordMessage message)
+    {
+        if (!Held(message, isEdit: true))
+        {
+            Edit(message);
+        }
+    }
+
+    public async Task<ulong> ResumeFromAsync(ulong channelId, CancellationToken cancellationToken)
+    {
+        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken);
+        var lastRoll = await context.Rolls.MaxAsync(roll => (long?)roll.Id, cancellationToken);
+        var lastGain = await context.Gains.MaxAsync(
+            gain => (long?)gain.MessageId,
+            cancellationToken
+        );
+        var last = (ulong)Math.Max(lastRoll ?? 0, lastGain ?? 0);
+
+        // Nothing Saved Yet Reads The Channel From Its Start
+        return last == 0
+            ? channelId
+            : Math.Max(
+                channelId,
+                DiscordMessage.IdAt(DiscordMessage.TimeOf(last) - s_resumeContext)
+            );
+    }
+
+    public async Task<int> ImportAsync(
+        IAsyncEnumerable<DiscordMessage> history,
+        CancellationToken cancellationToken
+    )
+    {
+        var count = 0;
+        try
+        {
+            await foreach (var message in history.WithCancellation(cancellationToken))
+            {
+                _imported.Add(message.Id);
+                Import(message, cancellationToken);
+                if (++count % ProgressEvery == 0 && logger.IsEnabled(LogLevel.Information))
+                {
+                    logger.LogInformation(
+                        "Read {Count} Messages Of History",
+                        Formatter.FormatNumber(count)
+                    );
+                }
+            }
+        }
+        finally
+        {
+            Release(cancellationToken);
+        }
+
+        return count;
+    }
+
+    public async Task WriteAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (await _rows.Reader.WaitToReadAsync(cancellationToken))
+            {
+                await SaveWaitingAsync();
+            }
+        }
+        catch (OperationCanceledException) { }
+
+        // Rows Still Waiting Are Saved Before Shutdown
+        await SaveWaitingAsync();
+    }
+
+    public async Task SavedAsync(CancellationToken cancellationToken)
+    {
+        // Every Row Handed Over So Far Has Reached The Database
+        while (Volatile.Read(ref _unsaved) > 0)
+        {
+            await Task.Delay(s_savedPoll, cancellationToken);
+        }
+    }
+
+    private void Save(object row)
+    {
+        Interlocked.Increment(ref _unsaved);
+        _rows.Writer.TryWrite(row);
+    }
+
+    private bool Held(DiscordMessage message, bool isEdit)
+    {
+        lock (_gate)
+        {
+            _held?.Add((message, isEdit));
+            return _held is not null;
+        }
+    }
+
+    private void Release(CancellationToken cancellationToken)
+    {
+        // Held Messages Run In Order, Those Already Read Skipped
+        while (true)
+        {
+            List<(DiscordMessage Message, bool IsEdit)> waiting;
+            lock (_gate)
+            {
+                if (_held is not { Count: > 0 })
+                {
+                    _held = null;
+                    _imported.Clear();
+                    return;
+                }
+
+                waiting = _held;
+                _held = [];
+            }
+
+            foreach (var (message, isEdit) in waiting)
+            {
+                if (isEdit)
+                {
+                    Edit(message);
+                }
+                else if (!_imported.Contains(message.Id) && RollOf(message) is { } roll)
+                {
+                    Open(roll, cancellationToken);
+                }
+            }
+        }
+    }
+
+    private void Import(DiscordMessage message, CancellationToken cancellationToken)
+    {
+        // A Claimed Card Reads As Rolled, Then Claimed
+        var owner =
+            message.EditedAt is not null && MudaeText.WasClaimable(message.Content, message.Embed)
+                ? MudaeText.OwnerOf(message.Embed?.FooterText)
+                : null;
+        var rolled =
+            owner is null || message.Embed is null
+                ? message
+                : message with
+                {
+                    Embed = message.Embed with { FooterText = null },
+                };
+        if (RollOf(rolled) is not { } roll)
+        {
+            return;
+        }
+
+        if (owner is not null)
+        {
+            Settle(roll, owner, message.EditedAt);
+        }
+        else if (time.GetUtcNow() - roll.RolledAt > s_claimWindow)
+        {
+            Save(roll);
+        }
+        else
+        {
+            Open(roll, cancellationToken);
+        }
+    }
+
+    private Roll? RollOf(DiscordMessage message)
+    {
+        if (message.AuthorId != MudaeText.MudaeId)
+        {
+            if (!message.AuthorIsBot && MudaeText.IsRollCommand(message.Content))
+            {
+                lock (_gate)
+                {
+                    _rollCommands.Add((message.AuthorName, message.SentAt));
+                }
+            }
+
+            return null;
+        }
+
+        CountGains(message);
+        if (MudaeText.RollLimitOwner(message.Content) is { } limited)
+        {
+            DropCommandOf(limited, message.SentAt);
+            return null;
+        }
+
+        if (MudaeText.ParseCard(message.Embed) is not { } card)
+        {
+            return null;
+        }
+
+        // Skip $mk Cards And Cards Nobody Rolled
+        var roller = message.SlashUser ?? TakeCommand(message.SentAt);
+        return card.Owner is not null || roller is null
+            ? null
+            : new Roll
+            {
+                Id = (long)message.Id,
+                Name = Cut(card.Name, KakeRankContext.NameLength),
+                Kakera = card.Kakera,
+                RolledBy = Cut(roller, KakeRankContext.PlayerLength),
+                RolledAt = message.SentAt,
+            };
+    }
+
+    private void Open(Roll roll, CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            if (!_openRolls.TryAdd((ulong)roll.Id, roll))
+            {
+                return;
+            }
+        }
+
+        _ = ResolveLaterAsync(roll, cancellationToken);
+    }
+
+    private void Edit(DiscordMessage message)
+    {
+        if (message.AuthorId == MudaeText.MudaeId)
+        {
+            CountGains(message);
+        }
+
+        // Mudae Names The Owner In The Footer Once Claimed
+        if (MudaeText.OwnerOf(message.Embed?.FooterText) is not { } owner)
+        {
+            return;
+        }
+
+        Roll? roll;
+        lock (_gate)
+        {
+            if (!_openRolls.Remove(message.Id, out roll))
+            {
+                return;
+            }
+        }
+
+        Settle(roll, owner, message.EditedAt);
+    }
+
+    private void Settle(Roll roll, string owner, DateTimeOffset? editedAt)
+    {
+        // An Edit Long After The Card Has No Claim Time
+        var milliseconds = Math.Round(
+            ((editedAt ?? time.GetUtcNow()) - roll.RolledAt).TotalMilliseconds
+        );
+        roll.ClaimedBy = Cut(owner, KakeRankContext.PlayerLength);
+        roll.ClaimMilliseconds =
+            milliseconds >= 0 && milliseconds <= s_claimWindow.TotalMilliseconds
+                ? (int)milliseconds
+                : null;
+        Save(roll);
+    }
+
+    private async Task ResolveLaterAsync(Roll roll, CancellationToken cancellationToken)
+    {
+        // Fire And Forget, So Every Failure Is Caught Here
+        try
+        {
+            var left = s_claimWindow - (time.GetUtcNow() - roll.RolledAt);
+            await Task.Delay(left > s_replayGrace ? left : s_replayGrace, time, cancellationToken);
+            lock (_gate)
+            {
+                if (!_openRolls.Remove((ulong)roll.Id))
+                {
+                    return;
+                }
+            }
+
+            Save(roll);
+            if (roll.Kakera >= BigMissKakera && time.GetUtcNow() - roll.RolledAt <= s_roastAge)
+            {
+                await RoastAsync(roll, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception exception)
+        {
+            logger.LogWarning("Failed To Post A Big Miss With {Type}", exception.GetType().Name);
+        }
+    }
+
+    private async Task RoastAsync(Roll miss, CancellationToken cancellationToken)
+    {
+        int version;
+        lock (_gate)
+        {
+            if (time.GetUtcNow() - _lastRoastAt < s_roastCooldown)
+            {
+                return;
+            }
+
+            if (_worstMiss is null || miss.Kakera > _worstMiss.Kakera)
+            {
+                _worstMiss = miss;
+            }
+
+            version = ++_missVersion;
+        }
+
+        // A Later Miss In The Batch Restarts The Wait
+        await Task.Delay(s_roastQuiet, time, cancellationToken);
+        Roll worst;
+        lock (_gate)
+        {
+            if (version != _missVersion || _worstMiss is null)
+            {
+                return;
+            }
+
+            worst = _worstMiss;
+            _worstMiss = null;
+            _lastRoastAt = time.GetUtcNow();
+        }
+
+        var roast = s_roasts[Random.Shared.Next(s_roasts.Length)];
+        await reply(
+            (ulong)worst.Id,
+            string.Format(
+                Formatter.Culture,
+                roast,
+                Formatter.FormatName(worst.Name),
+                Formatter.FormatKakera(worst.Kakera)
+            )
+        );
+    }
+
+    private string? TakeCommand(DateTimeOffset cardSentAt)
+    {
+        lock (_gate)
+        {
+            // Commands Mudae Never Answered Expire
+            _rollCommands.RemoveAll(command => cardSentAt - command.SentAt > s_commandAge);
+            while (
+                _rollCommands.FindIndex(command => command.SentAt <= cardSentAt)
+                    is var index
+                        and >= 0
+            )
+            {
+                var (player, sentAt) = _rollCommands[index];
+                _rollCommands.RemoveAt(index);
+
+                // An Old Unanswered Command Never Takes Another Player's Card
+                if (
+                    cardSentAt - sentAt <= s_staleCommand
+                    || !_rollCommands.Exists(command =>
+                        command.SentAt <= cardSentAt && command.Player != player
+                    )
+                )
+                {
+                    return player;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    private void DropCommandOf(string player, DateTimeOffset repliedAt)
+    {
+        lock (_gate)
+        {
+            var index = _rollCommands.FindIndex(command =>
+                command.SentAt <= repliedAt
+                && command.Player.Equals(player, StringComparison.OrdinalIgnoreCase)
+            );
+            if (index >= 0)
+            {
+                _rollCommands.RemoveAt(index);
+            }
+        }
+    }
+
+    private void CountGains(DiscordMessage message)
+    {
+        // The Database Keeps Each Line Once, Edits And Replays Included
+        var gains = MudaeText.KakeraGains(message.Content);
+        for (var line = 0; line < gains.Count; line++)
+        {
+            Save(
+                new Gain
+                {
+                    MessageId = (long)message.Id,
+                    Line = line,
+                    Player = Cut(gains[line].Player, KakeRankContext.PlayerLength),
+                    Amount = gains[line].Amount,
+                    GainedAt = message.SentAt,
+                }
+            );
+        }
+    }
+
+    private async Task SaveWaitingAsync()
+    {
+        while (true)
+        {
+            var batch = new List<object>();
+            while (batch.Count < BatchSize && _rows.Reader.TryRead(out var row))
+            {
+                batch.Add(row);
+            }
+
+            if (batch.Count == 0)
+            {
+                return;
+            }
+
+            if (await SaveAsync(batch) is null)
+            {
+                Interlocked.Add(ref _unsaved, -batch.Count);
+                continue;
+            }
+
+            // A Failed Batch Is Saved Row By Row, Duplicates Skipped
+            foreach (var row in batch)
+            {
+                if (await SaveAsync([row]) is { } failure && !IsDuplicate(failure))
+                {
+                    logger.LogWarning(
+                        "Failed To Save A {Row} With {Type}",
+                        row.GetType().Name,
+                        failure.GetType().Name
+                    );
+                }
+
+                Interlocked.Decrement(ref _unsaved);
+            }
+        }
+    }
+
+    private async Task<Exception?> SaveAsync(IReadOnlyList<object> rows)
+    {
+        // The Writer Never Dies, A Failure Is Handed Back
+        try
+        {
+            await using var context = await contextFactory.CreateDbContextAsync();
+            context.AddRange(await UnsavedAsync(context, rows));
+            await context.SaveChangesAsync();
+            return null;
+        }
+        catch (Exception exception)
+        {
+            return exception;
+        }
+    }
+
+    private static async Task<List<object>> UnsavedAsync(
+        KakeRankContext context,
+        IReadOnlyList<object> rows
+    )
+    {
+        // Rows Saved Before Are Left Out, So Inserts Never Clash
+        var rollIds = rows.OfType<Roll>().Select(roll => roll.Id).ToList();
+        var gainIds = rows.OfType<Gain>().Select(gain => gain.MessageId).Distinct().ToList();
+        var savedRolls =
+            rollIds.Count == 0
+                ? []
+                : (
+                    await context
+                        .Rolls.Where(roll => rollIds.Contains(roll.Id))
+                        .Select(roll => roll.Id)
+                        .ToListAsync()
+                ).ToHashSet();
+        var savedGains =
+            gainIds.Count == 0
+                ? []
+                : (
+                    await context
+                        .Gains.Where(gain => gainIds.Contains(gain.MessageId))
+                        .Select(gain => new { gain.MessageId, gain.Line })
+                        .ToListAsync()
+                )
+                    .Select(gain => (gain.MessageId, gain.Line))
+                    .ToHashSet();
+        var unsaved = new List<object>();
+        var keys = new HashSet<(long Id, int Line)>();
+        foreach (var row in rows)
+        {
+            (long Id, int Line) key = row is Gain gain
+                ? (gain.MessageId, gain.Line)
+                : (((Roll)row).Id, -1);
+            var saved = key.Line < 0 ? savedRolls.Contains(key.Id) : savedGains.Contains(key);
+            if (!saved && keys.Add(key))
+            {
+                unsaved.Add(row);
+            }
+        }
+
+        return unsaved;
+    }
+
+    private static bool IsDuplicate(Exception exception)
+    {
+        return exception
+            is DbUpdateException { InnerException: SqlException { Number: 2627 or 2601 } };
+    }
+
+    private static string Cut(string text, int length)
+    {
+        return text.Length <= length ? text : text[..length];
+    }
+}

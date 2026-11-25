@@ -1,0 +1,5 @@
+<Solution>
+    <Project Path="KakeRank.Bot/KakeRank.Bot.csproj" />
+    <Project Path="KakeRank.Data/KakeRank.Data.csproj" />
+    <Project Path="KakeRank.Services/KakeRank.Services.csproj" />
+</Solution>

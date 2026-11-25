@@ -1,0 +1,441 @@
+using System.Runtime.CompilerServices;
+using Discord;
+using Discord.WebSocket;
+using KakeRank.Data;
+using KakeRank.Data.Helpers;
+using KakeRank.Data.ViewModels;
+using KakeRank.Services.Mudae;
+using KakeRank.Services.Stats;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace KakeRank.Services.Discord;
+
+public sealed class KakeRankBot(
+    IDbContextFactory<KakeRankContext> contextFactory,
+    IConfiguration configuration,
+    ILogger<KakeRankBot> logger
+) : BackgroundService
+{
+    // Two Copies Online Would Post Everything Twice
+    private static readonly TimeSpan s_azureHandover = TimeSpan.FromMinutes(1);
+
+    private const int HistoryPage = 100;
+
+    // A Thousand Messages After The Recap Time Are Searched
+    private const int RecapPages = 10;
+
+    private readonly Leaderboard _leaderboard = new(contextFactory, TimeProvider.System);
+    private bool _registered;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var token = configuration["Discord:Token"];
+        var channelId = configuration.GetValue<ulong>("Discord:ChannelId");
+
+        // The Recap Goes To Chat, Shoutouts Stay With The Card
+        var recapChannelId = configuration.GetValue("Discord:RecapChannelId", channelId);
+        if (string.IsNullOrWhiteSpace(token) || channelId == 0)
+        {
+            logger.LogWarning("Skipped Discord, No Token Or Channel Set");
+            return;
+        }
+
+        // App Service Keeps The Old Copy Running Briefly
+        if (Environment.GetEnvironmentVariable("WEBSITE_SITE_NAME") is { Length: > 0 })
+        {
+            await Task.Delay(s_azureHandover, stoppingToken);
+        }
+
+        using var client = new DiscordSocketClient(
+            new DiscordSocketConfig
+            {
+                GatewayIntents =
+                    GatewayIntents.Guilds
+                    | GatewayIntents.GuildMessages
+                    | GatewayIntents.MessageContent,
+            }
+        );
+        var watcher = new RollWatcher(
+            contextFactory,
+            logger,
+            TimeProvider.System,
+            (messageId, text) => ReplyAsync(client, channelId, messageId, text)
+        );
+        client.Log += message =>
+        {
+            if (message.Severity <= LogSeverity.Warning)
+            {
+                logger.LogWarning(
+                    "Warned By Discord {Source} {Message} {Type}",
+                    message.Source,
+                    message.Message,
+                    message.Exception?.GetType().Name
+                );
+            }
+
+            return Task.CompletedTask;
+        };
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Ready += () =>
+        {
+            if (client.GetChannel(channelId) is null || client.GetChannel(recapChannelId) is null)
+            {
+                logger.LogWarning("Found No Roll Or Recap Channel, Check The Server");
+            }
+
+            ready.TrySetResult();
+            return Task.CompletedTask;
+        };
+
+        // Live Messages Wait Until The Missed History Is Read
+        watcher.HoldLive();
+        client.GuildAvailable += guild => RegisterCommandsAsync(guild, channelId);
+        client.MessageReceived += message =>
+            Handle(() =>
+            {
+                if (message.Channel.Id == channelId)
+                {
+                    watcher.OnMessage(MessageOf(message), stoppingToken);
+                }
+            });
+        client.MessageUpdated += (_, message, channel) =>
+            Handle(() =>
+            {
+                if (channel.Id == channelId)
+                {
+                    watcher.OnEdit(MessageOf(message));
+                }
+            });
+
+        // Answers Run Apart, A Slow Database Never Holds The Gateway
+        client.SlashCommandExecuted += command =>
+        {
+            _ = AnswerAsync(command, recapChannelId, stoppingToken);
+            return Task.CompletedTask;
+        };
+        client.AutocompleteExecuted += autocomplete =>
+        {
+            _ = SuggestAsync(autocomplete, stoppingToken);
+            return Task.CompletedTask;
+        };
+
+        // A Refused Token Must Never Take The Site Down
+        try
+        {
+            await client.LoginAsync(TokenType.Bot, token);
+            await client.StartAsync();
+        }
+        catch (Exception exception)
+        {
+            logger.LogError("Failed To Sign In To Discord With {Type}", exception.GetType().Name);
+            return;
+        }
+
+        logger.LogInformation("Signed In To Discord");
+        var imported = ImportHistoryAsync(client, watcher, channelId, ready.Task, stoppingToken);
+        await Task.WhenAll(
+            watcher.WriteAsync(stoppingToken),
+            imported,
+            PostRecapsAsync(client, watcher, recapChannelId, imported, stoppingToken)
+        );
+        await client.StopAsync();
+    }
+
+    private async Task ImportHistoryAsync(
+        DiscordSocketClient client,
+        RollWatcher watcher,
+        ulong channelId,
+        Task ready,
+        CancellationToken stoppingToken
+    )
+    {
+        // Everything Since The Last Saved Message, The First Time All
+        try
+        {
+            var count = await watcher.ImportAsync(
+                HistoryAsync(client, watcher, channelId, ready, stoppingToken),
+                stoppingToken
+            );
+            if (logger.IsEnabled(LogLevel.Information))
+            {
+                logger.LogInformation(
+                    "Imported {Count} Messages Of History",
+                    Formatter.FormatNumber(count)
+                );
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception exception)
+        {
+            logger.LogWarning("Failed To Import History With {Type}", exception.GetType().Name);
+        }
+    }
+
+    private static async IAsyncEnumerable<DiscordMessage> HistoryAsync(
+        DiscordSocketClient client,
+        RollWatcher watcher,
+        ulong channelId,
+        Task ready,
+        [EnumeratorCancellation] CancellationToken stoppingToken
+    )
+    {
+        await ready.WaitAsync(stoppingToken);
+        if (client.GetChannel(channelId) is not IMessageChannel channel)
+        {
+            yield break;
+        }
+
+        // Discord Serves A Hundred At A Time, Oldest First
+        var after = await watcher.ResumeFromAsync(channelId, stoppingToken);
+        while (true)
+        {
+            var page = (
+                await channel
+                    .GetMessagesAsync(
+                        after,
+                        Direction.After,
+                        HistoryPage,
+                        options: new RequestOptions { CancelToken = stoppingToken }
+                    )
+                    .FlattenAsync()
+            )
+                .OrderBy(message => message.Id)
+                .ToList();
+            foreach (var message in page)
+            {
+                yield return MessageOf(message);
+            }
+
+            if (page.Count < HistoryPage)
+            {
+                yield break;
+            }
+
+            after = page[^1].Id;
+        }
+    }
+
+    private async Task PostRecapsAsync(
+        DiscordSocketClient client,
+        RollWatcher watcher,
+        ulong channelId,
+        Task imported,
+        CancellationToken stoppingToken
+    )
+    {
+        try
+        {
+            // The First Recap Waits Until History Is Saved
+            await imported;
+            await watcher.SavedAsync(stoppingToken);
+            while (true)
+            {
+                // A Recap Missed While Offline Or Importing Comes Now
+                var recapAt = Leaderboard.LastRecapAt(DateTimeOffset.UtcNow);
+                await Guarded(() => PostRecapAsync(client, channelId, recapAt, stoppingToken));
+                await Task.Delay(Leaderboard.UntilRecap(DateTimeOffset.UtcNow), stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task PostRecapAsync(
+        DiscordSocketClient client,
+        ulong channelId,
+        DateTimeOffset recapAt,
+        CancellationToken stoppingToken
+    )
+    {
+        if (client.GetChannel(channelId) is not IMessageChannel channel)
+        {
+            logger.LogWarning("Skipped The Recap, Recap Channel Not Found");
+            return;
+        }
+
+        // Posted Already, By This Copy Or The One Before
+        var after = DiscordMessage.IdAt(recapAt);
+        for (var page = 0; page < RecapPages; page++)
+        {
+            var messages = (
+                await channel
+                    .GetMessagesAsync(
+                        after,
+                        Direction.After,
+                        HistoryPage,
+                        options: new RequestOptions { CancelToken = stoppingToken }
+                    )
+                    .FlattenAsync()
+            ).ToList();
+            if (
+                messages.Any(message =>
+                    message.Author.Id == client.CurrentUser.Id
+                    && message.Embeds.Any(embed => embed.Title == Leaderboard.RecapTitle)
+                )
+            )
+            {
+                return;
+            }
+
+            if (messages.Count < HistoryPage)
+            {
+                break;
+            }
+
+            after = messages.Max(message => message.Id);
+        }
+
+        if (await _leaderboard.RecapAsync(stoppingToken) is { } recap)
+        {
+            await channel.SendMessageAsync(embed: recap);
+            logger.LogInformation("Posted The Daily Recap");
+        }
+    }
+
+    private async Task RegisterCommandsAsync(SocketGuild guild, ulong channelId)
+    {
+        if (_registered || guild.GetChannel(channelId) is null)
+        {
+            return;
+        }
+
+        // Server Commands Show At Once, Global Ones Take An Hour
+        await Guarded(async () =>
+        {
+            await guild.BulkOverwriteApplicationCommandAsync(Leaderboard.SlashCommands());
+            _registered = true;
+            logger.LogInformation("Registered The Slash Commands");
+        });
+    }
+
+    private async Task AnswerAsync(
+        SocketSlashCommand command,
+        ulong recapChannelId,
+        CancellationToken stoppingToken
+    )
+    {
+        // Fire And Forget, So Every Failure Is Caught Here
+        try
+        {
+            await command.DeferAsync();
+            var options = command.Data.Options.ToDictionary(
+                option => option.Name,
+                option => option.Value?.ToString() ?? ""
+            );
+            var week = options.GetValueOrDefault("period") == "week";
+            var embed = command.Data.Name switch
+            {
+                "board" => await _leaderboard.BoardAsync(week, stoppingToken),
+                "top" => await _leaderboard.TopAsync(week, stoppingToken),
+                "seen" => await _leaderboard.SeenAsync(
+                    options.GetValueOrDefault("character") ?? "",
+                    stoppingToken
+                ),
+                _ => Leaderboard.Help(recapChannelId),
+            };
+            await command.FollowupAsync(embed: embed);
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning("Failed To Answer A Command With {Type}", exception.GetType().Name);
+            await Guarded(() =>
+                command.FollowupAsync(
+                    "Could not read the stats, try again in a moment",
+                    ephemeral: true
+                )
+            );
+        }
+    }
+
+    private async Task SuggestAsync(
+        SocketAutocompleteInteraction autocomplete,
+        CancellationToken stoppingToken
+    )
+    {
+        // Fire And Forget, So Every Failure Is Caught Here
+        try
+        {
+            var names = await _leaderboard.SuggestAsync(
+                autocomplete.Data.Current.Value?.ToString() ?? "",
+                stoppingToken
+            );
+            await autocomplete.RespondAsync(
+                names.Select(name => new AutocompleteResult(name, name))
+            );
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning("Failed To Suggest Characters With {Type}", exception.GetType().Name);
+        }
+    }
+
+    private static async Task ReplyAsync(
+        DiscordSocketClient client,
+        ulong channelId,
+        ulong messageId,
+        string text
+    )
+    {
+        if (client.GetChannel(channelId) is IMessageChannel channel)
+        {
+            await channel.SendMessageAsync(
+                text,
+                allowedMentions: AllowedMentions.None,
+                messageReference: new MessageReference(messageId, failIfNotExists: false)
+            );
+        }
+    }
+
+    private static DiscordMessage MessageOf(IMessage message)
+    {
+        var embed = message.Embeds.FirstOrDefault();
+        return new DiscordMessage(
+            message.Id,
+            message.Author.Id,
+            message.Author.Username,
+            message.Author.IsBot,
+            message.Content ?? "",
+            embed is null
+                ? null
+                : new MessageEmbed(
+                    embed.Author?.Name,
+                    embed.Description,
+                    embed.Footer?.Text,
+                    embed.Image is not null
+                ),
+            (message as IUserMessage)?.InteractionMetadata?.User?.Username,
+            message.EditedTimestamp
+        );
+    }
+
+    private Task Handle(Action work)
+    {
+        // One Bad Message Never Stops The Bot
+        try
+        {
+            work();
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning("Failed To Read A Message With {Type}", exception.GetType().Name);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private async Task Guarded(Func<Task> work)
+    {
+        // A Failed Post Or Reply Never Stops The Bot
+        try
+        {
+            await work();
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception exception)
+        {
+            logger.LogWarning("Failed To Reach Discord With {Type}", exception.GetType().Name);
+        }
+    }
+}
