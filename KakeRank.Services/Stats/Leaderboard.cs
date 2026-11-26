@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Discord;
 using KakeRank.Data;
 using KakeRank.Data.Helpers;
@@ -14,18 +15,20 @@ public sealed class Leaderboard(
 )
 {
     public const int RecapHour = 21;
-    public const string RecapTitle = "Daily Recap";
+    public const char Prefix = '!';
 
     private const int Places = 5;
     private const int TopCards = 10;
-
-    // Seen Names Three Other Fits, Autocomplete Offers What Discord Allows
     private const int SeenOthers = 3;
-    private const int Suggestions = 25;
-    private const int SuggestionLength = 100;
+
+    // Tries Up To 3 s After The Claim Still Raced
+    private const int SnipeSlack = 3000;
+
+    // Discord's Embed Limits
     private const int EmbedFieldLength = 1024;
     private const int EmbedTextLength = 4096;
-    private const string FieldGap = "\n\u200B";
+    private const int EmbedTotalLength = 6000;
+    private const string FieldGap = "\n​";
 
     // Medals And Keycaps, Markdown Lists Swallow Gaps On Phones
     private static readonly string[] s_places =
@@ -43,13 +46,14 @@ public sealed class Leaderboard(
     ];
     private static readonly char[] s_wordBreaks = [' ', '(', ')', '-', '.', '/'];
 
-    // Every Slash Command, Registered And Listed By Help
-    public static readonly (string Name, string Description)[] Commands =
+    // Every Command, Answered, Listed By Help And The Bot's Profile
+    public static readonly (string Name, string Usage, string Description)[] Commands =
     [
-        ("board", "Fastest claims, most steals and most kakera"),
-        ("top", "Best cards rolled and who got them"),
-        ("seen", "When a character was last rolled"),
-        ("help", "What KakeRank does"),
+        ("board", "!board", "Today's fastest claims, snipes, steals and kakera"),
+        ("top", "!top", "Today's best cards and who got them"),
+        ("seen", "!seen <character>", "When a character was last rolled"),
+        ("alltime", "!alltime", "Records since KakeRank joined"),
+        ("help", "!help", "What KakeRank does"),
     ];
 
     // The Owner's Accent Blue
@@ -59,11 +63,20 @@ public sealed class Leaderboard(
         "Europe/Brussels"
     );
 
-    public static DateTimeOffset StartOf(DateTimeOffset now, bool week)
+    // The Bot's About Me, Like Mudae's
+    public static string About { get; } =
+        "Mudae stats, leaderboards and recaps\n\nCommands\n"
+        + string.Join('\n', Commands.Select(command => $"{command.Usage} · {command.Description}"));
+
+    public static string RecapTitle(bool weekly)
+    {
+        return weekly ? "Weekly Recap" : "Daily Recap";
+    }
+
+    public static DateTimeOffset StartOfToday(DateTimeOffset now)
     {
         // A Day Starts At Brussels Midnight, Whatever Its Offset
-        var today = TimeZoneInfo.ConvertTime(now, s_brussels).Date;
-        return InBrussels(week ? today.AddDays(-6) : today);
+        return InBrussels(TimeZoneInfo.ConvertTime(now, s_brussels).Date);
     }
 
     public static DateTimeOffset LastRecapAt(DateTimeOffset now)
@@ -81,39 +94,34 @@ public sealed class Leaderboard(
         return (recap > now ? recap : InBrussels(today.AddDays(1))) - now;
     }
 
-    public static ApplicationCommandProperties[] SlashCommands()
+    public static bool IsWeekly(DateTimeOffset recapAt)
     {
-        var period = new SlashCommandOptionBuilder()
-            .WithName("period")
-            .WithDescription("Today or this week")
-            .WithType(ApplicationCommandOptionType.String)
-            .AddChoice("Today", "today")
-            .AddChoice("Week", "week");
-        return
-        [
-            .. Commands.Select(command =>
-            {
-                var builder = new SlashCommandBuilder()
-                    .WithName(command.Name)
-                    .WithDescription(command.Description);
-                return command.Name switch
-                {
-                    "board" or "top" => builder.AddOption(period).Build(),
-                    "seen" => builder
-                        .AddOption(
-                            new SlashCommandOptionBuilder()
-                                .WithName("character")
-                                .WithDescription("The character's name")
-                                .WithType(ApplicationCommandOptionType.String)
-                                .WithRequired(true)
-                                .WithAutocomplete(true)
-                                .WithMaxLength(KakeRankContext.NameLength)
-                        )
-                        .Build(),
-                    _ => builder.Build(),
-                };
-            }),
-        ];
+        return TimeZoneInfo.ConvertTime(recapAt, s_brussels).DayOfWeek == DayOfWeek.Sunday;
+    }
+
+    public static (string Name, string Argument)? CommandOf(string content)
+    {
+        // Like Mudae, The Prefix Touches The Command, Any Case
+        var text = content.Trim();
+        if (text.Length < 2 || text[0] != Prefix || char.IsWhiteSpace(text[1]))
+        {
+            return null;
+        }
+
+        var parts = text[1..].Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries);
+        var name = parts[0].ToLowerInvariant();
+        return Commands.Any(command => command.Name == name)
+            ? (name, parts.Length > 1 ? parts[1].Trim() : "")
+            : null;
+    }
+
+    public static ApplicationCommandProperties HelpCommand()
+    {
+        // Only Help Shows As A Slash Command
+        return new SlashCommandBuilder()
+            .WithName("help")
+            .WithDescription(Commands.Single(command => command.Name == "help").Description)
+            .Build();
     }
 
     public static Embed Help(ulong recapChannelId)
@@ -122,9 +130,11 @@ public sealed class Leaderboard(
             .WithDescription(
                 string.Join(
                     '\n',
-                    Commands.Select(command => $"`/{command.Name}` {command.Description}")
+                    Commands.Select(command => $"`{command.Usage}` {command.Description}")
                 )
+                    + "\n\n😤 Got Sniped is each player's quickest reaction on a card someone else claimed"
                     + $"\n\nEvery day at {RecapHour}:00 a recap of the last 24 hours lands in <#{recapChannelId}>, "
+                    + "every Sunday one of the whole week too, "
                     + "and the biggest unclaimed card of a roll batch worth "
                     + $"{Formatter.FormatKakera(RollWatcher.BigMissKakera)} or more gets a shoutout under it"
             )
@@ -132,71 +142,155 @@ public sealed class Leaderboard(
             .Build();
     }
 
-    public async Task<Embed> BoardAsync(bool week, CancellationToken cancellationToken)
+    public async Task<Embed> AnswerAsync(
+        string command,
+        string argument,
+        ulong recapChannelId,
+        CancellationToken cancellationToken
+    )
     {
-        var start = StartOf(time.GetUtcNow(), week);
-        var end = DateTimeOffset.MaxValue;
-        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken);
-        var fastest = await FastestAsync(context, start, end, Places, cancellationToken);
-        var steals = await StealsAsync(context, start, end, Places, cancellationToken);
-        var kakera = await KakeraAsync(context, start, end, Places, cancellationToken);
-        return Card(week ? "Board of the Week" : "Board of Today")
-            .WithFooter(PeriodOf(week))
-            .AddField(
-                "⚡ Fastest Claims",
-                Spaced(
-                    fastest.Select(claim =>
-                        $"**{Formatter.FormatSeconds(claim.ClaimMilliseconds ?? 0)}** {Formatter.FormatName(claim.ClaimedBy ?? "")} on {CardLink(claim)}"
-                    )
-                )
-            )
-            .AddField(
-                "🥷 Most Steals",
-                Spaced(
-                    steals.Select(row =>
-                        $"**{Formatter.FormatCount(row.Count, "Steal")}** {Formatter.FormatName(row.Player)}"
-                    )
-                )
-            )
-            .AddField(
-                "💎 Most Kakera",
-                Ranked(
-                    kakera.Select(row =>
-                        $"**{Formatter.FormatKakera((long)row.Value)}** {Formatter.FormatName(row.Player)}"
-                    )
-                )
-            )
-            .Build();
+        return command switch
+        {
+            "board" => await BoardAsync(cancellationToken),
+            "top" => await TopAsync(cancellationToken),
+            "seen" => await SeenAsync(argument, cancellationToken),
+            "alltime" => await AllTimeAsync(cancellationToken),
+            _ => Help(recapChannelId),
+        };
     }
 
-    public async Task<Embed> TopAsync(bool week, CancellationToken cancellationToken)
+    public async Task<Embed> BoardAsync(CancellationToken cancellationToken)
+    {
+        var start = StartOfToday(time.GetUtcNow());
+        var end = DateTimeOffset.MaxValue;
+        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken);
+        var rolls = RolledBetween(context, start, end);
+        return Board(
+            "Board of Today",
+            "Since Midnight",
+            ("⚡ Fastest Claims", ClaimRows(await FastestAsync(rolls, Places, cancellationToken))),
+            (
+                "😤 Got Sniped",
+                SnipedRows(await SnipedAsync(context, rolls, Places, cancellationToken))
+            ),
+            (
+                "🥷 Most Steals",
+                CountRows(
+                    await CountsAsync(
+                        Steals(rolls),
+                        roll => roll.ClaimedBy!,
+                        Places,
+                        cancellationToken
+                    ),
+                    "Steal"
+                )
+            ),
+            (
+                "💎 Most Kakera",
+                KakeraRows(await KakeraAsync(context, start, end, cancellationToken))
+            )
+        );
+    }
+
+    public async Task<Embed> AllTimeAsync(CancellationToken cancellationToken)
     {
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken);
-        var cards = await RolledBetween(
-                context,
-                StartOf(time.GetUtcNow(), week),
-                DateTimeOffset.MaxValue
-            )
-            .OrderByDescending(roll => roll.Kakera)
-            .ThenBy(roll => roll.RolledAt)
-            .Take(TopCards)
-            .ToListAsync(cancellationToken);
-        return Card(week ? "Top Cards of the Week" : "Top Cards of Today")
-            .WithFooter(PeriodOf(week))
-            .WithDescription(
-                Ranked(
-                    cards.Select(card =>
-                        $"**{Formatter.FormatKakera(card.Kakera)}** {CardLink(card)} · "
-                        + (
-                            card.ClaimedBy is null ? "Unclaimed"
-                            : card.ClaimMilliseconds is { } milliseconds
-                                ? $"{Formatter.FormatName(card.ClaimedBy)} in {Formatter.FormatSeconds(milliseconds)}"
-                            : Formatter.FormatName(card.ClaimedBy)
-                        )
+        var rolls = context.Rolls.AsNoTracking();
+        var first = await rolls.MinAsync(roll => (DateTimeOffset?)roll.RolledAt, cancellationToken);
+        return Board(
+            "Board of All Time",
+            first is { } since
+                ? $"Since {TimeZoneInfo.ConvertTime(since, s_brussels):yyyy-MM-dd}"
+                : "Since KakeRank Joined",
+            ("⚡ Fastest Claims", ClaimRows(await FastestAsync(rolls, Places, cancellationToken))),
+            (
+                "😤 Got Sniped",
+                SnipedRows(await SnipedAsync(context, rolls, Places, cancellationToken))
+            ),
+            (
+                "🥷 Most Steals",
+                CountRows(
+                    await CountsAsync(
+                        Steals(rolls),
+                        roll => roll.ClaimedBy!,
+                        Places,
+                        cancellationToken
                     ),
-                    EmbedTextLength
+                    "Steal"
+                )
+            ),
+            (
+                "😭 Most Robbed",
+                CountRows(
+                    await CountsAsync(
+                        Steals(rolls),
+                        roll => roll.RolledBy,
+                        Places,
+                        cancellationToken
+                    ),
+                    "Card"
+                )
+            ),
+            (
+                "💎 Most Kakera",
+                KakeraRows(
+                    await KakeraAsync(
+                        context,
+                        DateTimeOffset.MinValue,
+                        DateTimeOffset.MaxValue,
+                        cancellationToken
+                    )
+                )
+            ),
+            (
+                "🎲 Most Rolls",
+                CountRows(
+                    await CountsAsync(rolls, roll => roll.RolledBy, Places, cancellationToken),
+                    "Roll"
+                )
+            ),
+            (
+                "💍 Most Claims",
+                CountRows(
+                    await CountsAsync(
+                        rolls.Where(roll => roll.ClaimedBy != null),
+                        roll => roll.ClaimedBy!,
+                        Places,
+                        cancellationToken
+                    ),
+                    "Claim"
+                )
+            ),
+            (
+                "🏆 Best Claims",
+                CardRows(
+                    await Best(rolls.Where(roll => roll.ClaimedBy != null))
+                        .Take(Places)
+                        .ToListAsync(cancellationToken)
+                )
+            ),
+            (
+                "💀 Biggest Misses",
+                CardRows(
+                    await Best(rolls.Where(roll => roll.ClaimedBy == null))
+                        .Take(Places)
+                        .ToListAsync(cancellationToken)
                 )
             )
+        );
+    }
+
+    public async Task<Embed> TopAsync(CancellationToken cancellationToken)
+    {
+        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken);
+        var cards = await Best(
+                RolledBetween(context, StartOfToday(time.GetUtcNow()), DateTimeOffset.MaxValue)
+            )
+            .Take(TopCards)
+            .ToListAsync(cancellationToken);
+        return Card("Top Cards of Today")
+            .WithFooter("Since Midnight")
+            .WithDescription(Ranked(CardRows(cards), EmbedTextLength))
             .Build();
     }
 
@@ -205,7 +299,9 @@ public sealed class Leaderboard(
         var wanted = Wanted(name);
         if (wanted.Length == 0)
         {
-            return Card("Seen").WithDescription("Type a character's name").Build();
+            return Card("Seen")
+                .WithDescription("Type a character's name, like `!seen Rem`")
+                .Build();
         }
 
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken);
@@ -222,7 +318,7 @@ public sealed class Leaderboard(
         var times = await rolls.CountAsync(cancellationToken);
         var outcome = last.ClaimedBy is null
             ? "nobody claimed it"
-            : $"{Formatter.FormatName(last.ClaimedBy)} got it";
+            : $"{Formatter.FormatPlayer(last.ClaimedBy)} got it";
 
         // Other Characters The Text Fits, So A Wrong Pick Shows
         var others =
@@ -232,44 +328,20 @@ public sealed class Leaderboard(
         return Card(last.Name)
             .WithUrl(RollLink(last))
             .WithDescription(
-                $"Last rolled {Formatter.FormatAgo(last.RolledAt)} by {Formatter.FormatName(last.RolledBy)}, {outcome}\n"
-                    + $"**{Formatter.FormatKakera(last.Kakera)}** · Rolled {Formatter.FormatCount(times, "Time")}"
+                $"Last rolled {Formatter.FormatAgo(last.RolledAt)} by {Formatter.FormatPlayer(last.RolledBy)}, {outcome}\n"
+                    + $"{Formatter.FormatKakera(last.Kakera)} · Rolled {Formatter.FormatCount(times, "Time")}"
                     + others
             )
             .Build();
     }
 
-    public async Task<IReadOnlyList<string>> SuggestAsync(
-        string typed,
-        CancellationToken cancellationToken
-    )
+    public async Task<Embed?> RecapAsync(bool weekly, CancellationToken cancellationToken)
     {
-        // Nothing Typed Yet Offers The Newest Rolls
-        var wanted = Wanted(typed);
-        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken);
-        var names =
-            wanted.Length > 0
-                ? await MatchesAsync(context, wanted, Suggestions, cancellationToken)
-                : await context
-                    .Rolls.AsNoTracking()
-                    .GroupBy(roll => roll.Name)
-                    .Select(group => new
-                    {
-                        Name = group.Key,
-                        Last = group.Max(roll => roll.RolledAt),
-                    })
-                    .OrderByDescending(match => match.Last)
-                    .Take(Suggestions)
-                    .Select(match => match.Name)
-                    .ToListAsync(cancellationToken);
-        return [.. names.Where(name => name.Length <= SuggestionLength)];
-    }
-
-    public async Task<Embed?> RecapAsync(CancellationToken cancellationToken)
-    {
-        // The 24 Hours Before The Last Recap Time
+        // The Day Or Week Before The Last Recap Time
         var end = LastRecapAt(time.GetUtcNow());
-        var start = InBrussels(TimeZoneInfo.ConvertTime(end, s_brussels).DateTime.AddDays(-1));
+        var start = InBrussels(
+            TimeZoneInfo.ConvertTime(end, s_brussels).DateTime.AddDays(weekly ? -7 : -1)
+        );
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken);
         var rolls = RolledBetween(context, start, end);
         var count = await rolls.CountAsync(cancellationToken);
@@ -279,47 +351,38 @@ public sealed class Leaderboard(
         }
 
         var claimed = await rolls.CountAsync(roll => roll.ClaimedBy != null, cancellationToken);
-        var best = await rolls
-            .Where(roll => roll.ClaimedBy != null)
-            .OrderByDescending(roll => roll.Kakera)
-            .ThenBy(roll => roll.RolledAt)
+        var best = await Best(rolls.Where(roll => roll.ClaimedBy != null))
             .FirstOrDefaultAsync(cancellationToken);
-        var miss = await rolls
-            .Where(roll => roll.ClaimedBy == null)
-            .OrderByDescending(roll => roll.Kakera)
-            .ThenBy(roll => roll.RolledAt)
+        var miss = await Best(rolls.Where(roll => roll.ClaimedBy == null))
             .FirstOrDefaultAsync(cancellationToken);
-        var fastest = (
-            await FastestAsync(context, start, end, 1, cancellationToken)
-        ).FirstOrDefault();
-        var stealer = (
-            await StealsAsync(context, start, end, 1, cancellationToken)
-        ).FirstOrDefault();
-        var king = (await KakeraAsync(context, start, end, 1, cancellationToken)).FirstOrDefault();
+        var fastest = await FastestAsync(rolls, 1, cancellationToken);
+        var sniped = await SnipedAsync(context, rolls, 1, cancellationToken);
+        var stealer = await CountsAsync(
+            Steals(rolls),
+            roll => roll.ClaimedBy!,
+            1,
+            cancellationToken
+        );
+        var king = await KakeraAsync(context, start, end, cancellationToken);
 
         // Only What Happened Gets A Line
         List<string?> lines =
         [
-            $"🎲 **{Formatter.FormatCount(count, "Roll")}** · {Formatter.FormatNumber(claimed)} Claimed · {Formatter.FormatNumber(count - claimed)} Unclaimed",
-            best is null
-                ? null
-                : $"🏆 Best Claim **{Formatter.FormatKakera(best.Kakera)}** {CardLink(best)} by {Formatter.FormatName(best.ClaimedBy ?? "")}",
-            fastest is null
-                ? null
-                : $"⚡ Fastest Claim **{Formatter.FormatSeconds(fastest.ClaimMilliseconds ?? 0)}** {CardLink(fastest)} by {Formatter.FormatName(fastest.ClaimedBy ?? "")}",
-            stealer is null
-                ? null
-                : $"🥷 Top Stealer **{Formatter.FormatCount(stealer.Count, "Steal")}** {Formatter.FormatName(stealer.Player)}",
-            king is null
-                ? null
-                : $"💎 Kakera King **{Formatter.FormatKakera((long)king.Value)}** {Formatter.FormatName(king.Player)}",
-            miss is null
-                ? null
-                : $"💀 Biggest Miss **{Formatter.FormatKakera(miss.Kakera)}** {CardLink(miss)}",
+            $"🎲 {Formatter.FormatCount(count, "Roll")} · {Formatter.FormatValue($"{Formatter.FormatNumber(claimed)} Claimed")} · {Formatter.FormatValue($"{Formatter.FormatNumber(count - claimed)} Unclaimed")}",
+            best is null ? null : $"🏆 Best Claim {CardRow(best)}",
+            fastest.Count == 0 ? null : $"⚡ Fastest Claim {ClaimRows(fastest).First()}",
+            sniped.Count == 0 ? null : $"😤 Got Sniped {SnipedRows(sniped).First()}",
+            stealer.Count == 0 ? null : $"🥷 Top Stealer {CountRows(stealer, "Steal").First()}",
+            king.Count == 0 ? null : $"💎 Kakera King {KakeraRows(king).First()}",
+            miss is null ? null : $"💀 Biggest Miss {CardRow(miss)}",
         ];
-        return Card(RecapTitle)
+        return Card(RecapTitle(weekly))
             .WithDescription(string.Join('\n', lines.OfType<string>()))
-            .WithFooter($"The 24 Hours Before {RecapHour}:00")
+            .WithFooter(
+                weekly
+                    ? $"The 7 Days Before Sunday {RecapHour}:00"
+                    : $"The 24 Hours Before {RecapHour}:00"
+            )
             .Build();
     }
 
@@ -335,16 +398,25 @@ public sealed class Leaderboard(
             .Where(roll => roll.RolledAt >= start && roll.RolledAt < end);
     }
 
+    private static IQueryable<Roll> Steals(IQueryable<Roll> rolls)
+    {
+        // A Steal Claims Someone Else's Roll
+        return rolls.Where(roll => roll.ClaimedBy != null && roll.ClaimedBy != roll.RolledBy);
+    }
+
+    private static IQueryable<Roll> Best(IQueryable<Roll> rolls)
+    {
+        return rolls.OrderByDescending(roll => roll.Kakera).ThenBy(roll => roll.RolledAt);
+    }
+
     private static async Task<List<Roll>> FastestAsync(
-        KakeRankContext context,
-        DateTimeOffset start,
-        DateTimeOffset end,
+        IQueryable<Roll> rolls,
         int places,
         CancellationToken cancellationToken
     )
     {
         // Each Player's Quickest Claim, Its Card Named
-        var claims = await RolledBetween(context, start, end)
+        var claims = await rolls
             .Where(roll => roll.ClaimMilliseconds != null)
             .ToListAsync(cancellationToken);
         return
@@ -361,6 +433,81 @@ public sealed class Leaderboard(
                 .ThenBy(roll => roll.ClaimedBy, StringComparer.OrdinalIgnoreCase)
                 .Take(places),
         ];
+    }
+
+    private static async Task<List<(Attempt Attempt, Roll Roll)>> SnipedAsync(
+        KakeRankContext context,
+        IQueryable<Roll> rolls,
+        int places,
+        CancellationToken cancellationToken
+    )
+    {
+        // Each Player's Quickest Try On A Card Someone Else Claimed
+        var tries = await context
+            .Attempts.AsNoTracking()
+            .Join(
+                rolls.Where(roll => roll.ClaimedBy != null && roll.ClaimMilliseconds != null),
+                attempt => attempt.RollId,
+                roll => roll.Id,
+                (attempt, roll) => new { Attempt = attempt, Roll = roll }
+            )
+            .Where(pair =>
+                pair.Attempt.Player != pair.Roll.ClaimedBy
+                && pair.Attempt.Milliseconds <= pair.Roll.ClaimMilliseconds + SnipeSlack
+            )
+            .ToListAsync(cancellationToken);
+        return
+        [
+            .. tries
+                .GroupBy(pair => pair.Attempt.Player, StringComparer.OrdinalIgnoreCase)
+                .Select(group =>
+                    group
+                        .OrderBy(pair => pair.Attempt.Milliseconds)
+                        .ThenBy(pair => pair.Roll.RolledAt)
+                        .First()
+                )
+                .OrderBy(pair => pair.Attempt.Milliseconds)
+                .ThenBy(pair => pair.Attempt.Player, StringComparer.OrdinalIgnoreCase)
+                .Take(places)
+                .Select(pair => (pair.Attempt, pair.Roll)),
+        ];
+    }
+
+    private static Task<List<Ranking>> CountsAsync(
+        IQueryable<Roll> rolls,
+        Expression<Func<Roll, string>> player,
+        int places,
+        CancellationToken cancellationToken
+    )
+    {
+        return rolls
+            .GroupBy(player)
+            .Select(group => new Ranking { Player = group.Key, Value = group.Count() })
+            .OrderByDescending(row => row.Value)
+            .ThenBy(row => row.Player)
+            .Take(places)
+            .ToListAsync(cancellationToken);
+    }
+
+    private static Task<List<Ranking>> KakeraAsync(
+        KakeRankContext context,
+        DateTimeOffset start,
+        DateTimeOffset end,
+        CancellationToken cancellationToken
+    )
+    {
+        return context
+            .Gains.Where(gain => gain.GainedAt >= start && gain.GainedAt < end)
+            .GroupBy(gain => gain.Player)
+            .Select(group => new Ranking
+            {
+                Player = group.Key,
+                Value = group.Sum(gain => (long)gain.Amount),
+            })
+            .OrderByDescending(row => row.Value)
+            .ThenBy(row => row.Player)
+            .Take(Places)
+            .ToListAsync(cancellationToken);
     }
 
     private static async Task<List<string>> MatchesAsync(
@@ -405,52 +552,52 @@ public sealed class Leaderboard(
             ? wanted
             : wanted[..KakeRankContext.NameLength];
     }
+    #endregion
 
-    private static Task<List<Ranking>> StealsAsync(
-        KakeRankContext context,
-        DateTimeOffset start,
-        DateTimeOffset end,
-        int places,
-        CancellationToken cancellationToken
-    )
+    #region Rows
+    private IEnumerable<string> ClaimRows(IEnumerable<Roll> claims)
     {
-        // A Steal Claims Someone Else's Roll
-        return RolledBetween(context, start, end)
-            .Where(roll => roll.ClaimedBy != null && roll.ClaimedBy != roll.RolledBy)
-            .GroupBy(roll => roll.ClaimedBy!)
-            .Select(group => new Ranking
-            {
-                Player = group.Key,
-                Value = group.Count(),
-                Count = group.Count(),
-            })
-            .OrderByDescending(row => row.Count)
-            .ThenBy(row => row.Player)
-            .Take(places)
-            .ToListAsync(cancellationToken);
+        return claims.Select(claim =>
+            $"{Formatter.FormatSeconds(claim.ClaimMilliseconds ?? 0)} {Formatter.FormatPlayer(claim.ClaimedBy ?? "")} on {CardLink(claim)}"
+        );
     }
 
-    private static Task<List<Ranking>> KakeraAsync(
-        KakeRankContext context,
-        DateTimeOffset start,
-        DateTimeOffset end,
-        int places,
-        CancellationToken cancellationToken
-    )
+    private IEnumerable<string> SnipedRows(IEnumerable<(Attempt Attempt, Roll Roll)> tries)
     {
-        return context
-            .Gains.Where(gain => gain.GainedAt >= start && gain.GainedAt < end)
-            .GroupBy(gain => gain.Player)
-            .Select(group => new Ranking
-            {
-                Player = group.Key,
-                Value = group.Sum(gain => (long)gain.Amount),
-                Count = group.Count(),
-            })
-            .OrderByDescending(row => row.Value)
-            .ThenBy(row => row.Player)
-            .Take(places)
-            .ToListAsync(cancellationToken);
+        return tries.Select(pair =>
+            $"{Formatter.FormatSeconds(pair.Attempt.Milliseconds)} {Formatter.FormatPlayer(pair.Attempt.Player)} on {CardLink(pair.Roll)}"
+            + $" · Lost to {Formatter.FormatPlayer(pair.Roll.ClaimedBy ?? "")} in {Formatter.FormatSeconds(pair.Roll.ClaimMilliseconds ?? 0)}"
+        );
+    }
+
+    private static IEnumerable<string> CountRows(IEnumerable<Ranking> rows, string thing)
+    {
+        return rows.Select(row =>
+            $"{Formatter.FormatCount((int)row.Value, thing)} {Formatter.FormatPlayer(row.Player)}"
+        );
+    }
+
+    private static IEnumerable<string> KakeraRows(IEnumerable<Ranking> rows)
+    {
+        return rows.Select(row =>
+            $"{Formatter.FormatKakera(row.Value)} {Formatter.FormatPlayer(row.Player)}"
+        );
+    }
+
+    private IEnumerable<string> CardRows(IEnumerable<Roll> cards)
+    {
+        return cards.Select(CardRow);
+    }
+
+    private string CardRow(Roll card)
+    {
+        return $"{Formatter.FormatKakera(card.Kakera)} {CardLink(card)} · "
+            + (
+                card.ClaimedBy is null ? "Unclaimed"
+                : card.ClaimMilliseconds is { } milliseconds
+                    ? $"{Formatter.FormatPlayer(card.ClaimedBy)} in {Formatter.FormatSeconds(milliseconds)}"
+                : Formatter.FormatPlayer(card.ClaimedBy)
+            );
     }
     #endregion
 
@@ -469,17 +616,34 @@ public sealed class Leaderboard(
         return Formatter.FormatLink(roll.Name, RollLink(roll));
     }
 
-    private static string PeriodOf(bool week)
-    {
-        return week ? "Today and the 6 Days Before" : "Since Midnight";
-    }
-
     private static EmbedBuilder Card(string title)
     {
         return new EmbedBuilder().WithColor(s_accent).WithTitle(title);
     }
 
-    private static string Ranked(IEnumerable<string> rows, int limit = EmbedFieldLength)
+    private static Embed Board(
+        string title,
+        string footer,
+        params (string Name, IEnumerable<string> Rows)[] fields
+    )
+    {
+        // Fields Share Discord's Total, Gaps Under All But The Last
+        var card = Card(title).WithFooter(footer);
+        var left = EmbedTotalLength - title.Length - footer.Length;
+        for (var index = 0; index < fields.Length; index++)
+        {
+            var (name, rows) = fields[index];
+            var gap = index < fields.Length - 1 ? FieldGap : "";
+            var limit = Math.Min(EmbedFieldLength, left - name.Length) - gap.Length;
+            var value = Ranked(rows, limit) + gap;
+            left -= name.Length + value.Length;
+            card.AddField(name, value);
+        }
+
+        return card.Build();
+    }
+
+    private static string Ranked(IEnumerable<string> rows, int limit)
     {
         // Rows That Would Pass Discord's Limit Are Left Off
         var text = "";
@@ -503,18 +667,10 @@ public sealed class Leaderboard(
         return text.Length == 0 ? "Nothing Yet" : text;
     }
 
-    private static string Spaced(IEnumerable<string> rows)
-    {
-        // An Invisible Last Line Keeps The Next Field Apart
-        return $"{Ranked(rows, EmbedFieldLength - FieldGap.Length)}{FieldGap}";
-    }
-
     private sealed class Ranking
     {
         public required string Player { get; init; }
 
-        public double Value { get; init; }
-
-        public int Count { get; init; }
+        public long Value { get; init; }
     }
 }

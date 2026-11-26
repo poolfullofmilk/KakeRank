@@ -49,9 +49,17 @@ public sealed class RollWatcher(
         "📉 **{0}** ({1}) left unclaimed, tragic",
     ];
 
+    // The Owner's Locked Account Counts As Their New One
+    private const string LockedAccount = "038tu";
+    private const string NewAccount = "o38tu";
+
     private readonly Lock _gate = new();
     private readonly List<(string Player, DateTimeOffset SentAt)> _rollCommands = [];
     private readonly Dictionary<ulong, Roll> _openRolls = [];
+    private readonly Dictionary<
+        ulong,
+        (DateTimeOffset RolledAt, HashSet<string> Players)
+    > _watched = [];
     private readonly HashSet<ulong> _imported = [];
     private readonly Channel<object> _rows = Channel.CreateUnbounded<object>(
         new UnboundedChannelOptions { SingleReader = true }
@@ -85,6 +93,35 @@ public sealed class RollWatcher(
         {
             Edit(message);
         }
+    }
+
+    public void OnReaction(ulong messageId, string player)
+    {
+        // Each Player's First Reaction On An Open Card Counts
+        var name = PlayerOf(player);
+        int milliseconds;
+        lock (_gate)
+        {
+            if (
+                !_watched.TryGetValue(messageId, out var card)
+                || time.GetUtcNow() - card.RolledAt > s_claimWindow
+                || !card.Players.Add(name)
+            )
+            {
+                return;
+            }
+
+            milliseconds = (int)Math.Round((time.GetUtcNow() - card.RolledAt).TotalMilliseconds);
+        }
+
+        Save(
+            new Attempt
+            {
+                RollId = (long)messageId,
+                Player = name,
+                Milliseconds = milliseconds,
+            }
+        );
     }
 
     public async Task<ulong> ResumeFromAsync(ulong channelId, CancellationToken cancellationToken)
@@ -276,7 +313,7 @@ public sealed class RollWatcher(
                 Id = (long)message.Id,
                 Name = Cut(card.Name, KakeRankContext.NameLength),
                 Kakera = card.Kakera,
-                RolledBy = Cut(roller, KakeRankContext.PlayerLength),
+                RolledBy = PlayerOf(roller),
                 RolledAt = message.SentAt,
             };
     }
@@ -289,6 +326,15 @@ public sealed class RollWatcher(
             {
                 return;
             }
+
+            // Claim Tries Count Until The Window Ends, Late Losers Included
+            var expired = time.GetUtcNow() - s_claimWindow;
+            foreach (var old in _watched.Where(card => card.Value.RolledAt < expired).ToList())
+            {
+                _watched.Remove(old.Key);
+            }
+
+            _watched[(ulong)roll.Id] = (roll.RolledAt, []);
         }
 
         _ = ResolveLaterAsync(roll, cancellationToken);
@@ -325,7 +371,7 @@ public sealed class RollWatcher(
         var milliseconds = Math.Round(
             ((editedAt ?? time.GetUtcNow()) - roll.RolledAt).TotalMilliseconds
         );
-        roll.ClaimedBy = Cut(owner, KakeRankContext.PlayerLength);
+        roll.ClaimedBy = PlayerOf(owner);
         roll.ClaimMilliseconds =
             milliseconds >= 0 && milliseconds <= s_claimWindow.TotalMilliseconds
                 ? (int)milliseconds
@@ -463,7 +509,7 @@ public sealed class RollWatcher(
                 {
                     MessageId = (long)message.Id,
                     Line = line,
-                    Player = Cut(gains[line].Player, KakeRankContext.PlayerLength),
+                    Player = PlayerOf(gains[line].Player),
                     Amount = gains[line].Amount,
                     GainedAt = message.SentAt,
                 }
@@ -557,6 +603,13 @@ public sealed class RollWatcher(
         var keys = new HashSet<(long Id, int Line)>();
         foreach (var row in rows)
         {
+            // Claim Tries Are Live Only, Never Replayed
+            if (row is Attempt)
+            {
+                unsaved.Add(row);
+                continue;
+            }
+
             (long Id, int Line) key = row is Gain gain
                 ? (gain.MessageId, gain.Line)
                 : (((Roll)row).Id, -1);
@@ -579,5 +632,12 @@ public sealed class RollWatcher(
     private static string Cut(string text, int length)
     {
         return text.Length <= length ? text : text[..length];
+    }
+
+    private static string PlayerOf(string name)
+    {
+        return name.Equals(LockedAccount, StringComparison.OrdinalIgnoreCase)
+            ? NewAccount
+            : Cut(name, KakeRankContext.PlayerLength);
     }
 }

@@ -1,13 +1,15 @@
 # KakeRank
 
-A Discord bot that turns your server's Mudae rolls into leaderboards, a daily recap and a little friendly roasting.
+A Discord bot that turns your server's Mudae rolls into leaderboards, daily and weekly recaps and a little friendly roasting.
 
 ## Features
-- `/board` shows the fastest claims, most steals and most kakera of today or the week
-- `/top` lists the most valuable cards rolled and who claimed them how fast
-- `/seen` tells when a character was last rolled, by whom and who got it, with names suggested as you type
-- A recap of the last 24 hours lands in your chat channel every evening at 21:00
-- A short roast under the biggest unclaimed card of a roll batch worth 500 ka or more
+- `!board` shows today's fastest claims, who got sniped, most steals and most kakera
+- `!top` lists today's most valuable cards and who claimed them how fast
+- `!seen <character>` tells when a character was last rolled, by whom and who got it
+- `!alltime` shows the records: fastest claims, snipes, steals, most robbed, kakera, rolls, claims, best claims and biggest misses
+- `!help` or `/help` lists everything, and the bot's profile lists the commands like Mudae's
+- A recap of the last 24 hours lands in your chat channel every evening at 21:00, and one of the whole week every Sunday
+- A short roast under the biggest unclaimed card of a roll batch worth 500ka or more
 - Reads the whole channel history on its first start and fills any gap after a restart by itself
 
 ## Quick start
@@ -16,9 +18,10 @@ A Discord bot that turns your server's Mudae rolls into leaderboards, a daily re
 3. Put your roll and recap channel ids in `appsettings.json`, deploy it and set the token as `Discord__Token`
 
 ## ⚠️ Important
-- It only reads and posts, it never rolls, claims or clicks anything for anyone
-- Made for one server with one Mudae channel, with days and the recap in Brussels time
+- It only reads and posts, it never rolls, claims, reacts or clicks anything for anyone
+- Made for one server with one Mudae channel, with days and the recaps in Brussels time
 - Stats come from Mudae's own messages, so they cover everything the bot can read in the channel
+- Got Sniped comes from claim reactions seen live, so it starts empty and never sees button claims on wished cards
 
 ## Technical details
 - .NET 11 with Discord.Net and EF Core on Azure SQL, hosted on Azure App Service

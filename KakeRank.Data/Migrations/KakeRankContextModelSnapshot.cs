@@ -16,7 +16,7 @@ partial class KakeRankContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261125194450_Initial";
+    public override string LastMigrationId => "20261126183500_Attempts";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -27,6 +27,31 @@ partial class KakeRankContextModelSnapshot : ModelSnapshot
             .HasAnnotation("Relational:MaxIdentifierLength", 128);
 
         SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
+
+        modelBuilder.Entity(
+            "KakeRank.Data.Models.Attempt",
+            b =>
+            {
+                var id = b.Property<int>("Id").ValueGeneratedOnAdd().HasColumnType("int");
+
+                SqlServerPropertyBuilderExtensions.UseIdentityColumn(id);
+
+                b.Property<int>("Milliseconds").HasColumnType("int");
+
+                b.Property<string>("Player")
+                    .IsRequired()
+                    .HasMaxLength(64)
+                    .HasColumnType("nvarchar(64)");
+
+                b.Property<long>("RollId").HasColumnType("bigint");
+
+                b.HasKey("Id");
+
+                b.HasIndex("RollId", "Player").IsUnique();
+
+                b.ToTable("Attempts", "kakerank");
+            }
+        );
 
         modelBuilder.Entity(
             "KakeRank.Data.Models.Gain",

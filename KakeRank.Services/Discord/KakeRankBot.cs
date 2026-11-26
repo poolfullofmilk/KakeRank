@@ -60,6 +60,7 @@ public sealed class KakeRankBot(
                 GatewayIntents =
                     GatewayIntents.Guilds
                     | GatewayIntents.GuildMessages
+                    | GatewayIntents.GuildMessageReactions
                     | GatewayIntents.MessageContent,
             }
         );
@@ -97,13 +98,34 @@ public sealed class KakeRankBot(
 
         // Live Messages Wait Until The Missed History Is Read
         watcher.HoldLive();
-        client.GuildAvailable += guild => RegisterCommandsAsync(guild, channelId);
+        client.GuildAvailable += guild => RegisterAsync(client, guild, channelId);
         client.MessageReceived += message =>
             Handle(() =>
             {
                 if (message.Channel.Id == channelId)
                 {
                     watcher.OnMessage(MessageOf(message), stoppingToken);
+                }
+
+                // Answers Run Apart, A Slow Database Never Holds The Gateway
+                if (
+                    !message.Author.IsBot
+                    && message is IUserMessage command
+                    && Leaderboard.CommandOf(message.Content ?? "") is var (name, argument)
+                )
+                {
+                    _ = AnswerAsync(command, name, argument, recapChannelId, stoppingToken);
+                }
+            });
+        client.ReactionAdded += (message, channel, reaction) =>
+            Handle(() =>
+            {
+                if (
+                    channel.Id == channelId
+                    && reaction.User is { IsSpecified: true, Value.IsBot: false }
+                )
+                {
+                    watcher.OnReaction(message.Id, reaction.User.Value.Username);
                 }
             });
         client.MessageUpdated += (_, message, channel) =>
@@ -115,17 +137,8 @@ public sealed class KakeRankBot(
                 }
             });
 
-        // Answers Run Apart, A Slow Database Never Holds The Gateway
         client.SlashCommandExecuted += command =>
-        {
-            _ = AnswerAsync(command, recapChannelId, stoppingToken);
-            return Task.CompletedTask;
-        };
-        client.AutocompleteExecuted += autocomplete =>
-        {
-            _ = SuggestAsync(autocomplete, stoppingToken);
-            return Task.CompletedTask;
-        };
+            Guarded(() => command.RespondAsync(embed: Leaderboard.Help(recapChannelId)));
 
         // A Refused Token Must Never Take The Site Down
         try
@@ -240,7 +253,18 @@ public sealed class KakeRankBot(
             {
                 // A Recap Missed While Offline Or Importing Comes Now
                 var recapAt = Leaderboard.LastRecapAt(DateTimeOffset.UtcNow);
-                await Guarded(() => PostRecapAsync(client, channelId, recapAt, stoppingToken));
+                await Guarded(() =>
+                    PostRecapAsync(client, channelId, recapAt, weekly: false, stoppingToken)
+                );
+
+                // Sunday's Recap Time Also Brings The Week's
+                if (Leaderboard.IsWeekly(recapAt))
+                {
+                    await Guarded(() =>
+                        PostRecapAsync(client, channelId, recapAt, weekly: true, stoppingToken)
+                    );
+                }
+
                 await Task.Delay(Leaderboard.UntilRecap(DateTimeOffset.UtcNow), stoppingToken);
             }
         }
@@ -251,9 +275,11 @@ public sealed class KakeRankBot(
         DiscordSocketClient client,
         ulong channelId,
         DateTimeOffset recapAt,
+        bool weekly,
         CancellationToken stoppingToken
     )
     {
+        var title = Leaderboard.RecapTitle(weekly);
         if (client.GetChannel(channelId) is not IMessageChannel channel)
         {
             logger.LogWarning("Skipped The Recap, Recap Channel Not Found");
@@ -277,7 +303,7 @@ public sealed class KakeRankBot(
             if (
                 messages.Any(message =>
                     message.Author.Id == client.CurrentUser.Id
-                    && message.Embeds.Any(embed => embed.Title == Leaderboard.RecapTitle)
+                    && message.Embeds.Any(embed => embed.Title == title)
                 )
             )
             {
@@ -292,14 +318,17 @@ public sealed class KakeRankBot(
             after = messages.Max(message => message.Id);
         }
 
-        if (await _leaderboard.RecapAsync(stoppingToken) is { } recap)
+        if (await _leaderboard.RecapAsync(weekly, stoppingToken) is { } recap)
         {
             await channel.SendMessageAsync(embed: recap);
-            logger.LogInformation("Posted The Daily Recap");
+            if (logger.IsEnabled(LogLevel.Information))
+            {
+                logger.LogInformation("Posted The {Title}", title);
+            }
         }
     }
 
-    private async Task RegisterCommandsAsync(SocketGuild guild, ulong channelId)
+    private async Task RegisterAsync(DiscordSocketClient client, SocketGuild guild, ulong channelId)
     {
         if (_registered || guild.GetChannel(channelId) is null)
         {
@@ -309,70 +338,56 @@ public sealed class KakeRankBot(
         // Server Commands Show At Once, Global Ones Take An Hour
         await Guarded(async () =>
         {
-            await guild.BulkOverwriteApplicationCommandAsync(Leaderboard.SlashCommands());
+            await guild.BulkOverwriteApplicationCommandAsync([Leaderboard.HelpCommand()]);
             _registered = true;
-            logger.LogInformation("Registered The Slash Commands");
+            logger.LogInformation("Registered The Help Command");
+
+            // The Profile Lists The Commands, Like Mudae's
+            var application = await client.GetApplicationInfoAsync();
+            if (application.Description != Leaderboard.About)
+            {
+                await client.Rest.ModifyCurrentBotApplicationAsync(properties =>
+                    properties.Description = Leaderboard.About
+                );
+                logger.LogInformation("Updated The Bot's Description");
+            }
         });
     }
 
     private async Task AnswerAsync(
-        SocketSlashCommand command,
+        IUserMessage message,
+        string command,
+        string argument,
         ulong recapChannelId,
         CancellationToken stoppingToken
     )
     {
         // Fire And Forget, So Every Failure Is Caught Here
+        var reply = new MessageReference(message.Id, failIfNotExists: false);
         try
         {
-            await command.DeferAsync();
-            var options = command.Data.Options.ToDictionary(
-                option => option.Name,
-                option => option.Value?.ToString() ?? ""
+            var embed = await _leaderboard.AnswerAsync(
+                command,
+                argument,
+                recapChannelId,
+                stoppingToken
             );
-            var week = options.GetValueOrDefault("period") == "week";
-            var embed = command.Data.Name switch
-            {
-                "board" => await _leaderboard.BoardAsync(week, stoppingToken),
-                "top" => await _leaderboard.TopAsync(week, stoppingToken),
-                "seen" => await _leaderboard.SeenAsync(
-                    options.GetValueOrDefault("character") ?? "",
-                    stoppingToken
-                ),
-                _ => Leaderboard.Help(recapChannelId),
-            };
-            await command.FollowupAsync(embed: embed);
+            await message.Channel.SendMessageAsync(
+                embed: embed,
+                allowedMentions: AllowedMentions.None,
+                messageReference: reply
+            );
         }
         catch (Exception exception)
         {
             logger.LogWarning("Failed To Answer A Command With {Type}", exception.GetType().Name);
             await Guarded(() =>
-                command.FollowupAsync(
+                message.Channel.SendMessageAsync(
                     "Could not read the stats, try again in a moment",
-                    ephemeral: true
+                    allowedMentions: AllowedMentions.None,
+                    messageReference: reply
                 )
             );
-        }
-    }
-
-    private async Task SuggestAsync(
-        SocketAutocompleteInteraction autocomplete,
-        CancellationToken stoppingToken
-    )
-    {
-        // Fire And Forget, So Every Failure Is Caught Here
-        try
-        {
-            var names = await _leaderboard.SuggestAsync(
-                autocomplete.Data.Current.Value?.ToString() ?? "",
-                stoppingToken
-            );
-            await autocomplete.RespondAsync(
-                names.Select(name => new AutocompleteResult(name, name))
-            );
-        }
-        catch (Exception exception)
-        {
-            logger.LogWarning("Failed To Suggest Characters With {Type}", exception.GetType().Name);
         }
     }
 

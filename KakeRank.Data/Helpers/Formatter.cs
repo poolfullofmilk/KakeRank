@@ -19,12 +19,12 @@ public static class Formatter
 
     public static string FormatKakera(long amount)
     {
-        return amount.ToString("N0", Culture) + " ka";
+        return FormatValue(amount.ToString("N0", Culture) + "ka");
     }
 
     public static string FormatSeconds(double milliseconds)
     {
-        return (milliseconds / 1000).ToString("0.00", Culture) + " s";
+        return FormatValue((milliseconds / 1000).ToString("0.00", Culture) + "s");
     }
 
     public static string FormatNumber(int number)
@@ -34,7 +34,18 @@ public static class Formatter
 
     public static string FormatCount(int count, string thing)
     {
-        return $"{FormatNumber(count)} {thing}" + (count == 1 ? "" : "s");
+        return FormatValue($"{FormatNumber(count)} {thing}" + (count == 1 ? "" : "s"));
+    }
+
+    public static string FormatValue(string value)
+    {
+        // Every Shown Value Sits On Discord's Darker Code Background
+        return $"`{value}`";
+    }
+
+    public static string FormatPlayer(string player)
+    {
+        return $"**{FormatName(player)}**";
     }
 
     public static string FormatAgo(DateTimeOffset moment)
@@ -69,15 +80,16 @@ public static class Formatter
 
     private static bool SelfTestPasses()
     {
-        return FormatKakera(1628) == "1,628 ka"
-            && FormatKakera(0) == "0 ka"
-            && FormatKakera(3_000_000_000) == "3,000,000,000 ka"
-            && FormatSeconds(1320) == "1.32 s"
-            && FormatSeconds(6100) == "6.10 s"
-            && FormatCount(1, "Claim") == "1 Claim"
-            && FormatCount(0, "Steal") == "0 Steals"
-            && FormatCount(12, "Roll") == "12 Rolls"
-            && FormatCount(2010, "Roll") == "2,010 Rolls"
+        return FormatKakera(1628) == "`1,628ka`"
+            && FormatKakera(0) == "`0ka`"
+            && FormatKakera(3_000_000_000) == "`3,000,000,000ka`"
+            && FormatSeconds(1320) == "`1.32s`"
+            && FormatSeconds(6100) == "`6.10s`"
+            && FormatCount(1, "Claim") == "`1 Claim`"
+            && FormatCount(0, "Steal") == "`0 Steals`"
+            && FormatCount(12, "Roll") == "`12 Rolls`"
+            && FormatCount(2010, "Roll") == "`2,010 Rolls`"
+            && FormatPlayer("cute_beagle") == "**cute\\_beagle**"
             && FormatNumber(1964) == "1,964"
             && FormatAgo(DateTimeOffset.FromUnixTimeSeconds(1795629998)) == "<t:1795629998:R>"
             && FormatName("shikayo.") == "shikayo."
