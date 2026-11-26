@@ -27,7 +27,12 @@ public sealed class KakeRankBot(
     // A Thousand Messages After The Recap Time Are Searched
     private const int RecapPages = 10;
 
-    private readonly Leaderboard _leaderboard = new(contextFactory, TimeProvider.System);
+    // Cards Link To Their Roll In The Channel
+    private readonly Leaderboard _leaderboard = new(
+        contextFactory,
+        TimeProvider.System,
+        $"https://discord.com/channels/{configuration["Discord:GuildId"]}/{configuration["Discord:ChannelId"]}/"
+    );
     private bool _registered;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

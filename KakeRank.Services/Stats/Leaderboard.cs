@@ -9,7 +9,8 @@ namespace KakeRank.Services.Stats;
 
 public sealed class Leaderboard(
     IDbContextFactory<KakeRankContext> contextFactory,
-    TimeProvider time
+    TimeProvider time,
+    string rollLinks
 )
 {
     public const int RecapHour = 21;
@@ -24,6 +25,22 @@ public sealed class Leaderboard(
     private const int SuggestionLength = 100;
     private const int EmbedFieldLength = 1024;
     private const int EmbedTextLength = 4096;
+    private const string FieldGap = "\n\u200B";
+
+    // Medals And Keycaps, Markdown Lists Swallow Gaps On Phones
+    private static readonly string[] s_places =
+    [
+        "🥇",
+        "🥈",
+        "🥉",
+        "4️⃣",
+        "5️⃣",
+        "6️⃣",
+        "7️⃣",
+        "8️⃣",
+        "9️⃣",
+        "🔟",
+    ];
     private static readonly char[] s_wordBreaks = [' ', '(', ')', '-', '.', '/'];
 
     // Every Slash Command, Registered And Listed By Help
@@ -124,19 +141,20 @@ public sealed class Leaderboard(
         var steals = await StealsAsync(context, start, end, Places, cancellationToken);
         var kakera = await KakeraAsync(context, start, end, Places, cancellationToken);
         return Card(week ? "Board of the Week" : "Board of Today")
+            .WithFooter(PeriodOf(week))
             .AddField(
                 "⚡ Fastest Claims",
-                Ranked(
+                Spaced(
                     fastest.Select(claim =>
-                        $"{Formatter.FormatName(claim.ClaimedBy ?? "")} · {Formatter.FormatSeconds(claim.ClaimMilliseconds ?? 0)} on {Formatter.FormatName(claim.Name)}"
+                        $"**{Formatter.FormatSeconds(claim.ClaimMilliseconds ?? 0)}** {Formatter.FormatName(claim.ClaimedBy ?? "")} on {CardLink(claim)}"
                     )
                 )
             )
             .AddField(
                 "🥷 Most Steals",
-                Ranked(
+                Spaced(
                     steals.Select(row =>
-                        $"{Formatter.FormatName(row.Player)} · {Formatter.FormatCount(row.Count, "Steal")}"
+                        $"**{Formatter.FormatCount(row.Count, "Steal")}** {Formatter.FormatName(row.Player)}"
                     )
                 )
             )
@@ -144,7 +162,7 @@ public sealed class Leaderboard(
                 "💎 Most Kakera",
                 Ranked(
                     kakera.Select(row =>
-                        $"{Formatter.FormatName(row.Player)} · {Formatter.FormatKakera((long)row.Value)}"
+                        $"**{Formatter.FormatKakera((long)row.Value)}** {Formatter.FormatName(row.Player)}"
                     )
                 )
             )
@@ -164,10 +182,11 @@ public sealed class Leaderboard(
             .Take(TopCards)
             .ToListAsync(cancellationToken);
         return Card(week ? "Top Cards of the Week" : "Top Cards of Today")
+            .WithFooter(PeriodOf(week))
             .WithDescription(
                 Ranked(
                     cards.Select(card =>
-                        $"**{Formatter.FormatName(card.Name)}** {Formatter.FormatKakera(card.Kakera)} · "
+                        $"**{Formatter.FormatKakera(card.Kakera)}** {CardLink(card)} · "
                         + (
                             card.ClaimedBy is null ? "Unclaimed"
                             : card.ClaimMilliseconds is { } milliseconds
@@ -211,9 +230,10 @@ public sealed class Leaderboard(
                 ? $"\nAlso found: {string.Join(", ", names.Skip(1).Select(Formatter.FormatName))}"
                 : "";
         return Card(last.Name)
+            .WithUrl(RollLink(last))
             .WithDescription(
                 $"Last rolled {Formatter.FormatAgo(last.RolledAt)} by {Formatter.FormatName(last.RolledBy)}, {outcome}\n"
-                    + $"{Formatter.FormatKakera(last.Kakera)} · Rolled {Formatter.FormatCount(times, "Time")}"
+                    + $"**{Formatter.FormatKakera(last.Kakera)}** · Rolled {Formatter.FormatCount(times, "Time")}"
                     + others
             )
             .Build();
@@ -280,24 +300,27 @@ public sealed class Leaderboard(
         // Only What Happened Gets A Line
         List<string?> lines =
         [
-            $"🎲 {Formatter.FormatCount(count, "Roll")} · {Formatter.FormatNumber(claimed)} Claimed · {Formatter.FormatNumber(count - claimed)} Unclaimed",
+            $"🎲 **{Formatter.FormatCount(count, "Roll")}** · {Formatter.FormatNumber(claimed)} Claimed · {Formatter.FormatNumber(count - claimed)} Unclaimed",
             best is null
                 ? null
-                : $"🏆 Best Claim **{Formatter.FormatName(best.Name)}** {Formatter.FormatKakera(best.Kakera)} by {Formatter.FormatName(best.ClaimedBy ?? "")}",
+                : $"🏆 Best Claim **{Formatter.FormatKakera(best.Kakera)}** {CardLink(best)} by {Formatter.FormatName(best.ClaimedBy ?? "")}",
             fastest is null
                 ? null
-                : $"⚡ Fastest Claim **{Formatter.FormatName(fastest.Name)}** in {Formatter.FormatSeconds(fastest.ClaimMilliseconds ?? 0)} by {Formatter.FormatName(fastest.ClaimedBy ?? "")}",
+                : $"⚡ Fastest Claim **{Formatter.FormatSeconds(fastest.ClaimMilliseconds ?? 0)}** {CardLink(fastest)} by {Formatter.FormatName(fastest.ClaimedBy ?? "")}",
             stealer is null
                 ? null
-                : $"🥷 Top Stealer {Formatter.FormatName(stealer.Player)} · {Formatter.FormatCount(stealer.Count, "Steal")}",
+                : $"🥷 Top Stealer **{Formatter.FormatCount(stealer.Count, "Steal")}** {Formatter.FormatName(stealer.Player)}",
             king is null
                 ? null
-                : $"💎 Kakera King {Formatter.FormatName(king.Player)} · {Formatter.FormatKakera((long)king.Value)}",
+                : $"💎 Kakera King **{Formatter.FormatKakera((long)king.Value)}** {Formatter.FormatName(king.Player)}",
             miss is null
                 ? null
-                : $"💀 Biggest Miss **{Formatter.FormatName(miss.Name)}** {Formatter.FormatKakera(miss.Kakera)}",
+                : $"💀 Biggest Miss **{Formatter.FormatKakera(miss.Kakera)}** {CardLink(miss)}",
         ];
-        return Card(RecapTitle).WithDescription(string.Join('\n', lines.OfType<string>())).Build();
+        return Card(RecapTitle)
+            .WithDescription(string.Join('\n', lines.OfType<string>()))
+            .WithFooter($"The 24 Hours Before {RecapHour}:00")
+            .Build();
     }
 
     #region Rankings
@@ -436,6 +459,21 @@ public sealed class Leaderboard(
         return new DateTimeOffset(local, s_brussels.GetUtcOffset(local));
     }
 
+    private string RollLink(Roll roll)
+    {
+        return $"{rollLinks}{roll.Id}";
+    }
+
+    private string CardLink(Roll roll)
+    {
+        return Formatter.FormatLink(roll.Name, RollLink(roll));
+    }
+
+    private static string PeriodOf(bool week)
+    {
+        return week ? "Today and the 6 Days Before" : "Since Midnight";
+    }
+
     private static EmbedBuilder Card(string title)
     {
         return new EmbedBuilder().WithColor(s_accent).WithTitle(title);
@@ -448,7 +486,12 @@ public sealed class Leaderboard(
         var place = 0;
         foreach (var row in rows)
         {
-            var line = $"{++place}. {row}";
+            if (place == s_places.Length)
+            {
+                break;
+            }
+
+            var line = $"{s_places[place++]} {row}";
             if (text.Length + line.Length + 1 > limit)
             {
                 break;
@@ -458,6 +501,12 @@ public sealed class Leaderboard(
         }
 
         return text.Length == 0 ? "Nothing Yet" : text;
+    }
+
+    private static string Spaced(IEnumerable<string> rows)
+    {
+        // An Invisible Last Line Keeps The Next Field Apart
+        return $"{Ranked(rows, EmbedFieldLength - FieldGap.Length)}{FieldGap}";
     }
 
     private sealed class Ranking

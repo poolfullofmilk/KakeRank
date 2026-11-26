@@ -61,6 +61,12 @@ public static class Formatter
         return escaped.ToString();
     }
 
+    public static string FormatLink(string name, string url)
+    {
+        // Brackets Would End The Link Text Early
+        return $"[{FormatName(name).Replace("[", "\\[").Replace("]", "\\]")}]({url})";
+    }
+
     private static bool SelfTestPasses()
     {
         return FormatKakera(1628) == "1,628 ka"
@@ -78,6 +84,8 @@ public static class Formatter
             && FormatName("cute_beagle_91130") == "cute\\_beagle\\_91130"
             && FormatName("*Re_Zero* `x` a|b \\") == "\\*Re\\_Zero\\* \\`x\\` a\\|b \\\\"
             && FormatName(new string('a', 200)).Length == ShownNameLength
-            && FormatName(new string('a', 200)).EndsWith('…');
+            && FormatName(new string('a', 200)).EndsWith('…')
+            && FormatLink("Rem", "https://x/1") == "[Rem](https://x/1)"
+            && FormatLink("A [B]_c", "u") == "[A \\[B\\]\\_c](u)";
     }
 }
