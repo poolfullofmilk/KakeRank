@@ -18,6 +18,7 @@ public sealed class Leaderboard(
     public const char Prefix = '!';
 
     private const int Places = 5;
+    private const int FastestClaims = 10;
     private const int TopCards = 10;
     private const int SeenOthers = 3;
 
@@ -30,20 +31,6 @@ public sealed class Leaderboard(
     private const int EmbedTotalLength = 6000;
     private const string FieldGap = "\n​";
 
-    // Medals And Keycaps, Markdown Lists Swallow Gaps On Phones
-    private static readonly string[] s_places =
-    [
-        "🥇",
-        "🥈",
-        "🥉",
-        "4️⃣",
-        "5️⃣",
-        "6️⃣",
-        "7️⃣",
-        "8️⃣",
-        "9️⃣",
-        "🔟",
-    ];
     private static readonly char[] s_wordBreaks = [' ', '(', ')', '-', '.', '/'];
 
     // Every Command, Answered, Listed By Help And The Bot's Profile
@@ -53,6 +40,7 @@ public sealed class Leaderboard(
         ("top", "!top", "Today's best cards and who got them"),
         ("seen", "!seen <character>", "When a character was last rolled"),
         ("alltime", "!alltime", "Records since KakeRank joined"),
+        ("snipe", "!snipe", "Deleted messages of the last hour and who wrote them"),
         ("help", "!help", "What KakeRank does"),
     ];
 
@@ -62,6 +50,12 @@ public sealed class Leaderboard(
     private static readonly TimeZoneInfo s_brussels = TimeZoneInfo.FindSystemTimeZoneById(
         "Europe/Brussels"
     );
+
+    // Deletes Live In Memory, Only The Last Hour
+    private static readonly TimeSpan s_deleteWindow = TimeSpan.FromHours(1);
+    private const int SnipeMessages = 3;
+    private readonly Lock _deletesGate = new();
+    private readonly Queue<Deleted> _deletes = [];
 
     // The Bot's About Me, Like Mudae's
     public static string About { get; } =
@@ -137,6 +131,8 @@ public sealed class Leaderboard(
                     + "every Sunday one of the whole week too, "
                     + "and the biggest unclaimed card of a roll batch worth "
                     + $"{Formatter.FormatKakera(RollWatcher.BigMissKakera)} or more gets a shoutout under it"
+                    + "\n\n🗑️ Snipe shows the messages deleted in every channel, by who wrote them, "
+                    + $"the newest {SnipeMessages} each, for messages sent while KakeRank was online"
             )
             .WithFooter(AppInfo.VersionText)
             .Build();
@@ -155,8 +151,50 @@ public sealed class Leaderboard(
             "top" => await TopAsync(cancellationToken),
             "seen" => await SeenAsync(argument, cancellationToken),
             "alltime" => await AllTimeAsync(cancellationToken),
+            "snipe" => Snipe(),
             _ => Help(recapChannelId),
         };
+    }
+
+    public void OnDelete(string player, ulong channelId, string text)
+    {
+        // The Owner Clears Their Locked Account, Never Shown
+        if (player.Equals(RollWatcher.LockedAccount, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        lock (_deletesGate)
+        {
+            ForgetOldDeletes();
+            _deletes.Enqueue(new Deleted(time.GetUtcNow(), player, channelId, text));
+        }
+    }
+
+    public Embed Snipe()
+    {
+        // Each Player's Count, Then Their Newest Deleted Messages
+        List<string> rows;
+        lock (_deletesGate)
+        {
+            ForgetOldDeletes();
+            rows =
+            [
+                .. _deletes
+                    .GroupBy(delete => delete.Player, StringComparer.OrdinalIgnoreCase)
+                    .OrderByDescending(group => group.Count())
+                    .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase)
+                    .Select(group =>
+                        $"{Formatter.FormatCount(group.Count(), "Message")} {Formatter.FormatPlayer(group.Key)}"
+                        + string.Concat(group.Reverse().Take(SnipeMessages).Select(DeletedRow))
+                    ),
+            ];
+        }
+
+        return Card("Deleted Messages")
+            .WithFooter("The Last Hour")
+            .WithDescription(Ranked(rows, EmbedTextLength))
+            .Build();
     }
 
     public async Task<Embed> BoardAsync(CancellationToken cancellationToken)
@@ -168,7 +206,10 @@ public sealed class Leaderboard(
         return Board(
             "Board of Today",
             "Since Midnight",
-            ("⚡ Fastest Claims", ClaimRows(await FastestAsync(rolls, Places, cancellationToken))),
+            (
+                "⚡ Fastest Claims",
+                ClaimRows(await FastestAsync(rolls, FastestClaims, cancellationToken))
+            ),
             (
                 "😤 Got Sniped",
                 SnipedRows(await SnipedAsync(context, rolls, Places, cancellationToken))
@@ -202,7 +243,10 @@ public sealed class Leaderboard(
             first is { } since
                 ? $"Since {TimeZoneInfo.ConvertTime(since, s_brussels):yyyy-MM-dd}"
                 : "Since KakeRank Joined",
-            ("⚡ Fastest Claims", ClaimRows(await FastestAsync(rolls, Places, cancellationToken))),
+            (
+                "⚡ Fastest Claims",
+                ClaimRows(await FastestAsync(rolls, FastestClaims, cancellationToken))
+            ),
             (
                 "😤 Got Sniped",
                 SnipedRows(await SnipedAsync(context, rolls, Places, cancellationToken))
@@ -409,30 +453,19 @@ public sealed class Leaderboard(
         return rolls.OrderByDescending(roll => roll.Kakera).ThenBy(roll => roll.RolledAt);
     }
 
-    private static async Task<List<Roll>> FastestAsync(
+    private static Task<List<Roll>> FastestAsync(
         IQueryable<Roll> rolls,
         int places,
         CancellationToken cancellationToken
     )
     {
-        // Each Player's Quickest Claim, Its Card Named
-        var claims = await rolls
+        // The Quickest Claims, A Player Can Show Twice
+        return rolls
             .Where(roll => roll.ClaimMilliseconds != null)
+            .OrderBy(roll => roll.ClaimMilliseconds)
+            .ThenBy(roll => roll.RolledAt)
+            .Take(places)
             .ToListAsync(cancellationToken);
-        return
-        [
-            .. claims
-                .GroupBy(roll => roll.ClaimedBy!, StringComparer.OrdinalIgnoreCase)
-                .Select(group =>
-                    group
-                        .OrderBy(roll => roll.ClaimMilliseconds)
-                        .ThenBy(roll => roll.RolledAt)
-                        .First()
-                )
-                .OrderBy(roll => roll.ClaimMilliseconds)
-                .ThenBy(roll => roll.ClaimedBy, StringComparer.OrdinalIgnoreCase)
-                .Take(places),
-        ];
     }
 
     private static async Task<List<(Attempt Attempt, Roll Roll)>> SnipedAsync(
@@ -601,6 +634,22 @@ public sealed class Leaderboard(
     }
     #endregion
 
+    private static string DeletedRow(Deleted delete)
+    {
+        // Text Last, So It Never Starts A Heading Or List
+        var text = delete.Text.ReplaceLineEndings(" ").Trim();
+        return $"\n> <#{delete.ChannelId}> {Formatter.FormatAgo(delete.At)} · "
+            + (text.Length == 0 ? "📎 No text" : Formatter.FormatName(text));
+    }
+
+    private void ForgetOldDeletes()
+    {
+        while (_deletes.TryPeek(out var delete) && time.GetUtcNow() - delete.At > s_deleteWindow)
+        {
+            _deletes.Dequeue();
+        }
+    }
+
     private static DateTimeOffset InBrussels(DateTime local)
     {
         return new DateTimeOffset(local, s_brussels.GetUtcOffset(local));
@@ -627,10 +676,18 @@ public sealed class Leaderboard(
         params (string Name, IEnumerable<string> Rows)[] fields
     )
     {
+        // First List Takes The Description, Ten Links Overflow A Field
+        var (leadName, leadRows) = fields[0];
+        var heading = $"**{leadName}**\n";
+        var lead =
+            heading
+            + Ranked(leadRows, EmbedTextLength - heading.Length - FieldGap.Length)
+            + FieldGap;
+        var card = Card(title).WithFooter(footer).WithDescription(lead);
+
         // Fields Share Discord's Total, Gaps Under All But The Last
-        var card = Card(title).WithFooter(footer);
-        var left = EmbedTotalLength - title.Length - footer.Length;
-        for (var index = 0; index < fields.Length; index++)
+        var left = EmbedTotalLength - title.Length - footer.Length - lead.Length;
+        for (var index = 1; index < fields.Length; index++)
         {
             var (name, rows) = fields[index];
             var gap = index < fields.Length - 1 ? FieldGap : "";
@@ -650,12 +707,8 @@ public sealed class Leaderboard(
         var place = 0;
         foreach (var row in rows)
         {
-            if (place == s_places.Length)
-            {
-                break;
-            }
-
-            var line = $"{s_places[place++]} {row}";
+            // An Escaped Dot Is No Markdown List, Which Swallowed Gaps
+            var line = $"{++place}\\. {row}";
             if (text.Length + line.Length + 1 > limit)
             {
                 break;
@@ -666,6 +719,8 @@ public sealed class Leaderboard(
 
         return text.Length == 0 ? "Nothing Yet" : text;
     }
+
+    private sealed record Deleted(DateTimeOffset At, string Player, ulong ChannelId, string Text);
 
     private sealed class Ranking
     {

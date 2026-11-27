@@ -27,6 +27,9 @@ public sealed class KakeRankBot(
     // A Thousand Messages After The Recap Time Are Searched
     private const int RecapPages = 10;
 
+    // ponytail: deletes older than the cache have no author
+    private const int MessageCache = 1000;
+
     // Cards Link To Their Roll In The Channel
     private readonly Leaderboard _leaderboard = new(
         contextFactory,
@@ -62,6 +65,7 @@ public sealed class KakeRankBot(
                     | GatewayIntents.GuildMessages
                     | GatewayIntents.GuildMessageReactions
                     | GatewayIntents.MessageContent,
+                MessageCacheSize = MessageCache,
             }
         );
         var watcher = new RollWatcher(
@@ -137,6 +141,16 @@ public sealed class KakeRankBot(
                 }
             });
 
+        client.MessageDeleted += (message, _) => Handle(() => OnDeleted(message));
+        client.MessagesBulkDeleted += (messages, _) =>
+            Handle(() =>
+            {
+                foreach (var message in messages)
+                {
+                    OnDeleted(message);
+                }
+            });
+
         client.SlashCommandExecuted += command =>
             Guarded(() => command.RespondAsync(embed: Leaderboard.Help(recapChannelId)));
 
@@ -201,7 +215,9 @@ public sealed class KakeRankBot(
     )
     {
         await ready.WaitAsync(stoppingToken);
-        if (client.GetChannel(channelId) is not IMessageChannel channel)
+
+        // Cached Live Messages Would Skip The Gap, So REST
+        if (await client.Rest.GetChannelAsync(channelId) is not IMessageChannel channel)
         {
             yield break;
         }
@@ -280,7 +296,7 @@ public sealed class KakeRankBot(
     )
     {
         var title = Leaderboard.RecapTitle(weekly);
-        if (client.GetChannel(channelId) is not IMessageChannel channel)
+        if (await client.Rest.GetChannelAsync(channelId) is not IMessageChannel channel)
         {
             logger.LogWarning("Skipped The Recap, Recap Channel Not Found");
             return;
@@ -404,6 +420,19 @@ public sealed class KakeRankBot(
                 text,
                 allowedMentions: AllowedMentions.None,
                 messageReference: new MessageReference(messageId, failIfNotExists: false)
+            );
+        }
+    }
+
+    private void OnDeleted(Cacheable<IMessage, ulong> message)
+    {
+        // Discord Names No Author, Only A Cached Message Has One
+        if (message is { HasValue: true, Value.Author.IsBot: false })
+        {
+            _leaderboard.OnDelete(
+                message.Value.Author.Username,
+                message.Value.Channel.Id,
+                message.Value.Content ?? ""
             );
         }
     }

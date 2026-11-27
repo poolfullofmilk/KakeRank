@@ -50,7 +50,7 @@ public sealed class RollWatcher(
     ];
 
     // The Owner's Locked Account Counts As Their New One
-    private const string LockedAccount = "038tu";
+    public const string LockedAccount = "038tu";
     private const string NewAccount = "o38tu";
 
     private readonly Lock _gate = new();
