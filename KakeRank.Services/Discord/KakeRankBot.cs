@@ -45,6 +45,9 @@ public sealed class KakeRankBot(
 
         // The Recap Goes To Chat, Shoutouts Stay With The Card
         var recapChannelId = configuration.GetValue("Discord:RecapChannelId", channelId);
+
+        // Divorces And Daily Kakera Moved To The Harem Channel
+        var haremChannelId = configuration.GetValue<ulong>("Discord:HaremChannelId");
         if (string.IsNullOrWhiteSpace(token) || channelId == 0)
         {
             logger.LogWarning("Skipped Discord, No Token Or Channel Set");
@@ -72,7 +75,8 @@ public sealed class KakeRankBot(
             contextFactory,
             logger,
             TimeProvider.System,
-            (messageId, text) => ReplyAsync(client, channelId, messageId, text)
+            (messageId, text) => ReplyAsync(client, channelId, messageId, text),
+            channelId
         );
         client.Log += message =>
         {
@@ -106,7 +110,7 @@ public sealed class KakeRankBot(
         client.MessageReceived += message =>
             Handle(() =>
             {
-                if (message.Channel.Id == channelId)
+                if (message.Channel.Id == channelId || message.Channel.Id == haremChannelId)
                 {
                     watcher.OnMessage(MessageOf(message), stoppingToken);
                 }
@@ -167,7 +171,13 @@ public sealed class KakeRankBot(
         }
 
         logger.LogInformation("Signed In To Discord");
-        var imported = ImportHistoryAsync(client, watcher, channelId, ready.Task, stoppingToken);
+        var imported = ImportHistoryAsync(
+            client,
+            watcher,
+            [channelId, haremChannelId],
+            ready.Task,
+            stoppingToken
+        );
         await Task.WhenAll(
             watcher.WriteAsync(stoppingToken),
             imported,
@@ -179,18 +189,19 @@ public sealed class KakeRankBot(
     private async Task ImportHistoryAsync(
         DiscordSocketClient client,
         RollWatcher watcher,
-        ulong channelId,
+        ulong[] channelIds,
         Task ready,
         CancellationToken stoppingToken
     )
     {
-        // Everything Since The Last Saved Message, The First Time All
+        // Everything Since The Last Saved Message, One Channel After Another
         try
         {
-            var count = await watcher.ImportAsync(
-                HistoryAsync(client, watcher, channelId, ready, stoppingToken),
-                stoppingToken
-            );
+            var history = channelIds
+                .Where(channelId => channelId != 0)
+                .Select(channelId => HistoryAsync(client, watcher, channelId, ready, stoppingToken))
+                .Aggregate(AsyncEnumerable.Concat);
+            var count = await watcher.ImportAsync(history, stoppingToken);
             if (logger.IsEnabled(LogLevel.Information))
             {
                 logger.LogInformation(
@@ -455,7 +466,8 @@ public sealed class KakeRankBot(
                     embed.Image is not null
                 ),
             (message as IUserMessage)?.InteractionMetadata?.User?.Username,
-            message.EditedTimestamp
+            message.EditedTimestamp,
+            message.Channel.Id
         );
     }
 

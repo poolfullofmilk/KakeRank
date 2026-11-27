@@ -18,8 +18,10 @@ public sealed class Leaderboard(
     public const char Prefix = '!';
 
     private const int Places = 5;
-    private const int FastestClaims = 10;
-    private const int TopCards = 10;
+    private const int TopRows = 10;
+
+    // Fastest Claims And Got Sniped Sit In The Description
+    private const int LeadLists = 2;
     private const int SeenOthers = 3;
 
     // Tries Up To 3 s After The Claim Still Raced
@@ -126,7 +128,7 @@ public sealed class Leaderboard(
                     '\n',
                     Commands.Select(command => $"`{command.Usage}` {command.Description}")
                 )
-                    + "\n\n😤 Got Sniped is each player's quickest reaction on a card someone else claimed"
+                    + "\n\n😤 Got Sniped lists the quickest reactions on cards someone else claimed first"
                     + $"\n\nEvery day at {RecapHour}:00 a recap of the last 24 hours lands in <#{recapChannelId}>, "
                     + "every Sunday one of the whole week too, "
                     + "and the biggest unclaimed card of a roll batch worth "
@@ -206,13 +208,10 @@ public sealed class Leaderboard(
         return Board(
             "Board of Today",
             "Since Midnight",
-            (
-                "⚡ Fastest Claims",
-                ClaimRows(await FastestAsync(rolls, FastestClaims, cancellationToken))
-            ),
+            ("⚡ Fastest Claims", ClaimRows(await FastestAsync(rolls, TopRows, cancellationToken))),
             (
                 "😤 Got Sniped",
-                SnipedRows(await SnipedAsync(context, rolls, Places, cancellationToken))
+                SnipedRows(await SnipedAsync(context, rolls, TopRows, cancellationToken))
             ),
             (
                 "🥷 Most Steals",
@@ -243,13 +242,10 @@ public sealed class Leaderboard(
             first is { } since
                 ? $"Since {TimeZoneInfo.ConvertTime(since, s_brussels):yyyy-MM-dd}"
                 : "Since KakeRank Joined",
-            (
-                "⚡ Fastest Claims",
-                ClaimRows(await FastestAsync(rolls, FastestClaims, cancellationToken))
-            ),
+            ("⚡ Fastest Claims", ClaimRows(await FastestAsync(rolls, TopRows, cancellationToken))),
             (
                 "😤 Got Sniped",
-                SnipedRows(await SnipedAsync(context, rolls, Places, cancellationToken))
+                SnipedRows(await SnipedAsync(context, rolls, TopRows, cancellationToken))
             ),
             (
                 "🥷 Most Steals",
@@ -330,7 +326,7 @@ public sealed class Leaderboard(
         var cards = await Best(
                 RolledBetween(context, StartOfToday(time.GetUtcNow()), DateTimeOffset.MaxValue)
             )
-            .Take(TopCards)
+            .Take(TopRows)
             .ToListAsync(cancellationToken);
         return Card("Top Cards of Today")
             .WithFooter("Since Midnight")
@@ -475,7 +471,7 @@ public sealed class Leaderboard(
         CancellationToken cancellationToken
     )
     {
-        // Each Player's Quickest Try On A Card Someone Else Claimed
+        // The Quickest Tries On Cards Someone Else Claimed
         var tries = await context
             .Attempts.AsNoTracking()
             .Join(
@@ -488,22 +484,12 @@ public sealed class Leaderboard(
                 pair.Attempt.Player != pair.Roll.ClaimedBy
                 && pair.Attempt.Milliseconds <= pair.Roll.ClaimMilliseconds + SnipeSlack
             )
+            .OrderBy(pair => pair.Attempt.Milliseconds)
+            .ThenBy(pair => pair.Roll.RolledAt)
+            .ThenBy(pair => pair.Attempt.Player)
+            .Take(places)
             .ToListAsync(cancellationToken);
-        return
-        [
-            .. tries
-                .GroupBy(pair => pair.Attempt.Player, StringComparer.OrdinalIgnoreCase)
-                .Select(group =>
-                    group
-                        .OrderBy(pair => pair.Attempt.Milliseconds)
-                        .ThenBy(pair => pair.Roll.RolledAt)
-                        .First()
-                )
-                .OrderBy(pair => pair.Attempt.Milliseconds)
-                .ThenBy(pair => pair.Attempt.Player, StringComparer.OrdinalIgnoreCase)
-                .Take(places)
-                .Select(pair => (pair.Attempt, pair.Roll)),
-        ];
+        return [.. tries.Select(pair => (pair.Attempt, pair.Roll))];
     }
 
     private static Task<List<Ranking>> CountsAsync(
@@ -676,18 +662,34 @@ public sealed class Leaderboard(
         params (string Name, IEnumerable<string> Rows)[] fields
     )
     {
-        // First List Takes The Description, Ten Links Overflow A Field
-        var (leadName, leadRows) = fields[0];
-        var heading = $"**{leadName}**\n";
-        var lead =
-            heading
-            + Ranked(leadRows, EmbedTextLength - heading.Length - FieldGap.Length)
-            + FieldGap;
+        // Ten Linked Rows Overflow A Field, So Those Lead
+        var fieldsLength = fields[LeadLists..]
+            .Sum(field =>
+                field.Name.Length + Ranked(field.Rows, EmbedFieldLength).Length + FieldGap.Length
+            );
+
+        // Lead Lists Share What Fields Leave, A Quarter At Least
+        var budget = Math.Clamp(
+            EmbedTotalLength - title.Length - footer.Length - fieldsLength,
+            EmbedTotalLength / 4,
+            EmbedTextLength
+        );
+        var lead = "";
+        for (var index = 0; index < LeadLists; index++)
+        {
+            var (name, rows) = fields[index];
+            var heading = $"{(lead.Length == 0 ? "" : "\n")}**{name}**\n";
+
+            // An Even Share, Room Left Unused Passes On
+            var room = (budget - lead.Length) / (LeadLists - index);
+            lead += heading + Ranked(rows, room - heading.Length - FieldGap.Length) + FieldGap;
+        }
+
         var card = Card(title).WithFooter(footer).WithDescription(lead);
 
         // Fields Share Discord's Total, Gaps Under All But The Last
         var left = EmbedTotalLength - title.Length - footer.Length - lead.Length;
-        for (var index = 1; index < fields.Length; index++)
+        for (var index = LeadLists; index < fields.Length; index++)
         {
             var (name, rows) = fields[index];
             var gap = index < fields.Length - 1 ? FieldGap : "";

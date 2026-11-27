@@ -13,7 +13,8 @@ public sealed class RollWatcher(
     IDbContextFactory<KakeRankContext> contextFactory,
     ILogger logger,
     TimeProvider time,
-    Func<ulong, string, Task> reply
+    Func<ulong, string, Task> reply,
+    ulong rollChannelId = 0
 )
 {
     public const int BigMissKakera = 500;
@@ -55,6 +56,10 @@ public sealed class RollWatcher(
 
     private readonly Lock _gate = new();
     private readonly List<(string Player, DateTimeOffset SentAt)> _rollCommands = [];
+    private readonly Dictionary<
+        ulong,
+        List<(string Player, DateTimeOffset SentAt)>
+    > _dailyCommands = [];
     private readonly Dictionary<ulong, Roll> _openRolls = [];
     private readonly Dictionary<
         ulong,
@@ -281,18 +286,21 @@ public sealed class RollWatcher(
     {
         if (message.AuthorId != MudaeText.MudaeId)
         {
-            if (!message.AuthorIsBot && MudaeText.IsRollCommand(message.Content))
+            if (!message.AuthorIsBot)
             {
-                lock (_gate)
-                {
-                    _rollCommands.Add((message.AuthorName, message.SentAt));
-                }
+                Queue(message);
             }
 
             return null;
         }
 
-        CountGains(message);
+        // Kakera Counts Everywhere, Cards Only Where Rolls Happen
+        CountGains(message, isNew: true);
+        if (message.ChannelId != rollChannelId)
+        {
+            return null;
+        }
+
         if (MudaeText.RollLimitOwner(message.Content) is { } limited)
         {
             DropCommandOf(limited, message.SentAt);
@@ -305,7 +313,7 @@ public sealed class RollWatcher(
         }
 
         // Skip $mk Cards And Cards Nobody Rolled
-        var roller = message.SlashUser ?? TakeCommand(message.SentAt);
+        var roller = message.SlashUser ?? TakeCommand(_rollCommands, message.SentAt);
         return card.Owner is not null || roller is null
             ? null
             : new Roll
@@ -344,7 +352,7 @@ public sealed class RollWatcher(
     {
         if (message.AuthorId == MudaeText.MudaeId)
         {
-            CountGains(message);
+            CountGains(message, isNew: false);
         }
 
         // Mudae Names The Owner In The Footer Once Claimed
@@ -452,26 +460,49 @@ public sealed class RollWatcher(
         );
     }
 
-    private string? TakeCommand(DateTimeOffset cardSentAt)
+    private void Queue(DiscordMessage message)
+    {
+        lock (_gate)
+        {
+            if (message.ChannelId == rollChannelId && MudaeText.IsRollCommand(message.Content))
+            {
+                _rollCommands.Add((message.AuthorName, message.SentAt));
+            }
+            else if (MudaeText.IsDailyKakeraCommand(message.Content))
+            {
+                // Each Channel Answers Its Own Daily Kakera
+                if (!_dailyCommands.TryGetValue(message.ChannelId, out var commands))
+                {
+                    commands = [];
+                    _dailyCommands[message.ChannelId] = commands;
+                }
+
+                commands.Add((message.AuthorName, message.SentAt));
+            }
+        }
+    }
+
+    private string? TakeCommand(
+        List<(string Player, DateTimeOffset SentAt)> commands,
+        DateTimeOffset answeredAt
+    )
     {
         lock (_gate)
         {
             // Commands Mudae Never Answered Expire
-            _rollCommands.RemoveAll(command => cardSentAt - command.SentAt > s_commandAge);
+            commands.RemoveAll(command => answeredAt - command.SentAt > s_commandAge);
             while (
-                _rollCommands.FindIndex(command => command.SentAt <= cardSentAt)
-                    is var index
-                        and >= 0
+                commands.FindIndex(command => command.SentAt <= answeredAt) is var index and >= 0
             )
             {
-                var (player, sentAt) = _rollCommands[index];
-                _rollCommands.RemoveAt(index);
+                var (player, sentAt) = commands[index];
+                commands.RemoveAt(index);
 
-                // An Old Unanswered Command Never Takes Another Player's Card
+                // An Old Unanswered Command Never Takes Another Player's Answer
                 if (
-                    cardSentAt - sentAt <= s_staleCommand
-                    || !_rollCommands.Exists(command =>
-                        command.SentAt <= cardSentAt && command.Player != player
+                    answeredAt - sentAt <= s_staleCommand
+                    || !commands.Exists(command =>
+                        command.SentAt <= answeredAt && command.Player != player
                     )
                 )
                 {
@@ -480,6 +511,16 @@ public sealed class RollWatcher(
             }
 
             return null;
+        }
+    }
+
+    private string? DailyOwner(DiscordMessage message)
+    {
+        lock (_gate)
+        {
+            return _dailyCommands.TryGetValue(message.ChannelId, out var commands)
+                ? TakeCommand(commands, message.SentAt)
+                : null;
         }
     }
 
@@ -498,10 +539,25 @@ public sealed class RollWatcher(
         }
     }
 
-    private void CountGains(DiscordMessage message)
+    private void CountGains(DiscordMessage message, bool isNew)
     {
-        // The Database Keeps Each Line Once, Edits And Replays Included
-        var gains = MudaeText.KakeraGains(message.Content);
+        // Button Clicks, Divorces And Daily Kakera, Each Line Once
+        List<(string Player, int Amount)> gains = [.. MudaeText.KakeraGains(message.Content)];
+        if (MudaeText.Divorce(message.Content) is { } divorce)
+        {
+            gains.Add(divorce);
+        }
+
+        // Only A New Answer Takes A Waiting Command
+        if (
+            isNew
+            && MudaeText.DailyKakera(message.Content) is { } daily
+            && DailyOwner(message) is { } owner
+        )
+        {
+            gains.Add((owner, daily));
+        }
+
         for (var line = 0; line < gains.Count; line++)
         {
             Save(

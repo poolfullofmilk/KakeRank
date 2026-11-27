@@ -27,6 +27,9 @@ public static partial class MudaeText
         "marry",
     ];
 
+    // Its Reply Names Nobody, So It Queues Like A Roll
+    private static readonly HashSet<string> s_dailyKakeraWords = ["dk", "dailykakera"];
+
     static MudaeText()
     {
         Debug.Assert(SelfTestPasses());
@@ -80,13 +83,40 @@ public static partial class MudaeText
     public static bool IsRollCommand(string? content)
     {
         // Anyone's Prefix Roll, So Mudae's Card Matches Its Sender
+        return IsCommand(content, s_rollWords);
+    }
+
+    public static bool IsDailyKakeraCommand(string? content)
+    {
+        return IsCommand(content, s_dailyKakeraWords);
+    }
+
+    public static int? DailyKakera(string? content)
+    {
+        return DailyKakeraGain().Match(Normalize(content)) is { Success: true } gain
+            ? NumberOf(gain.Groups["amount"].Value)
+            : null;
+    }
+
+    public static (string Player, int Amount)? Divorce(string? content)
+    {
+        // The Last Name Before The Divorce Line Is The Player
+        return
+            DivorceGain().Match(Normalize(content)) is { Success: true } divorce
+            && NumberOf(divorce.Groups["amount"].Value) is { } amount
+            ? (divorce.Groups["player"].Value, amount)
+            : null;
+    }
+
+    private static bool IsCommand(string? content, HashSet<string> words)
+    {
         var text = (content ?? "").Trim();
         return text.StartsWith('$')
             && text.Length > 1
             && !char.IsWhiteSpace(text[1])
             && text[1..].Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries)
                 is [{ } word, ..]
-            && s_rollWords.Contains(word.ToLowerInvariant());
+            && words.Contains(word.ToLowerInvariant());
     }
 
     public static string? RollLimitOwner(string? content)
@@ -140,6 +170,14 @@ public static partial class MudaeText
 
     [GeneratedRegex(@"(?<player>[\w.]+)\s*\+(?<amount>\d[\d,.]*)\s*\(\$k\)")]
     private static partial Regex KakeraGain();
+
+    [GeneratedRegex(@"^\+(?<amount>\d[\d,.]*)\s*:kakera:\s*added to your kakera collection")]
+    private static partial Regex DailyKakeraGain();
+
+    [GeneratedRegex(
+        @"(?<player>[\w.]+) are now divorced\..*?\(\+(?<amount>\d[\d,.]*)\s*:kakera:\)"
+    )]
+    private static partial Regex DivorceGain();
 
     private static bool SelfTestPasses()
     {
@@ -263,6 +301,35 @@ public static partial class MudaeText
             && !IsRollCommand("$")
             && !IsRollCommand("$ wa")
             && !IsRollCommand("wa")
-            && !IsRollCommand(null);
+            && !IsRollCommand(null)
+            && IsDailyKakeraCommand("$dk")
+            && IsDailyKakeraCommand("$DailyKakera")
+            && !IsDailyKakeraCommand("$dku")
+            && !IsDailyKakeraCommand("$wa")
+            && !IsRollCommand("$dk")
+            && DailyKakera(
+                "**+193**<:kakera:469835869059153940>added to your kakera collection! (**11,504** total)."
+            ) == 193
+            && DailyKakera(
+                "**+1,210**<:kakera:469835869059153940>added to your kakera collection! (**9,298** total). **1** $dk left."
+            ) == 1210
+            && DailyKakera("**038tu**, next $dk in 7h 27 min.") is null
+            && Divorce(
+                "💔 **Makoto Niijima** and **optiefennou** are now divorced. 💔 (+**382**<:kakera:469835869059153940>)"
+            )
+                is ("optiefennou", 382)
+            && Divorce(
+                "💔 **Beta**, **Mai**, **Neji Hyuuga**, **Schwi Dola** and **vinsmokefigo** are now divorced. 💔 (+**831**<:kakera:469835869059153940>)"
+            )
+                is ("vinsmokefigo", 831)
+            && Divorce(
+                "💔 **Invisible Woman (Susan Storm)** and **shikayo.** are now divorced. 💔 (+**106**<:kakera:469835869059153940>)"
+            )
+                is ("shikayo.", 106)
+            && Divorce("**Makoto Niijima**: Do you confirm the divorce? (y/n/yes/no)") is null
+            && KakeraGains(
+                "💔 **Makoto Niijima** and **optiefennou** are now divorced. 💔 (+**382**<:kakera:469835869059153940>)"
+            )
+                is [];
     }
 }
