@@ -14,10 +14,14 @@ public sealed class RollWatcher(
     ILogger logger,
     TimeProvider time,
     Func<ulong, string, Task> reply,
-    ulong rollChannelId = 0
+    ulong rollChannelId = 0,
+    ulong guildId = 0
 )
 {
     public const int BigMissKakera = 500;
+
+    // Tries Up To 3 s After The Claim Still Raced
+    public const int SnipeSlack = 3000;
 
     // Mudae Gives 45 s To Claim, Replays Get Extra
     private static readonly TimeSpan s_claimWindow = TimeSpan.FromSeconds(60);
@@ -40,6 +44,10 @@ public sealed class RollWatcher(
     // History Restarts A Little Before The Last Saved Message
     private static readonly TimeSpan s_resumeContext = TimeSpan.FromMinutes(2);
     private const int BatchSize = 200;
+
+    // A Failed Row Waits And Tries Again, For 10 Minutes
+    private static readonly TimeSpan s_retryPause = TimeSpan.FromSeconds(30);
+    private const int SaveTries = 20;
     private const int ProgressEvery = 10_000;
 
     private static readonly string[] s_roasts =
@@ -54,6 +62,8 @@ public sealed class RollWatcher(
     public const string LockedAccount = "038tu";
     private const string NewAccount = "o38tu";
 
+    // Every Row Belongs To The Server It Was Read In
+    private readonly long _guild = (long)guildId;
     private readonly Lock _gate = new();
     private readonly List<(string Player, DateTimeOffset SentAt)> _rollCommands = [];
     private readonly Dictionary<
@@ -63,9 +73,11 @@ public sealed class RollWatcher(
     private readonly Dictionary<ulong, Roll> _openRolls = [];
     private readonly Dictionary<
         ulong,
-        (DateTimeOffset RolledAt, HashSet<string> Players)
+        (DateTimeOffset RolledAt, Dictionary<ulong, Attempt> Tries)
     > _watched = [];
+    private readonly Dictionary<ulong, (string Username, string DisplayName)> _players = [];
     private readonly HashSet<ulong> _imported = [];
+    private readonly Dictionary<object, int> _failures = [];
     private readonly Channel<object> _rows = Channel.CreateUnbounded<object>(
         new UnboundedChannelOptions { SingleReader = true }
     );
@@ -100,46 +112,48 @@ public sealed class RollWatcher(
         }
     }
 
-    public void OnReaction(ulong messageId, string player)
+    public void OnPlayer(ulong userId, string username, string displayName)
+    {
+        NotePlayer(userId, username, displayName, live: true);
+    }
+
+    public void OnReaction(ulong messageId, ulong userId, string player)
     {
         // Each Player's First Reaction On An Open Card Counts
-        var name = PlayerOf(player);
-        int milliseconds;
         lock (_gate)
         {
             if (
                 !_watched.TryGetValue(messageId, out var card)
                 || time.GetUtcNow() - card.RolledAt > s_claimWindow
-                || !card.Players.Add(name)
+                || card.Tries.ContainsKey(userId)
             )
             {
                 return;
             }
 
-            milliseconds = (int)Math.Round((time.GetUtcNow() - card.RolledAt).TotalMilliseconds);
-        }
-
-        Save(
-            new Attempt
+            // Saved When The Window Ends, Unless Mudae Refuses It
+            card.Tries[userId] = new Attempt
             {
                 RollId = (long)messageId,
-                Player = name,
-                Milliseconds = milliseconds,
-            }
-        );
+                Player = PlayerOf(player),
+                Milliseconds = (int)
+                    Math.Round((time.GetUtcNow() - card.RolledAt).TotalMilliseconds),
+            };
+        }
     }
 
     public async Task<ulong> ResumeFromAsync(ulong channelId, CancellationToken cancellationToken)
     {
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken);
-        var lastRoll = await context.Rolls.MaxAsync(roll => (long?)roll.Id, cancellationToken);
-        var lastGain = await context.Gains.MaxAsync(
-            gain => (long?)gain.MessageId,
-            cancellationToken
-        );
+        var lastRoll = await context
+            .Rolls.Where(roll => roll.GuildId == _guild)
+            .MaxAsync(roll => (long?)roll.Id, cancellationToken);
+        var lastGain = await context
+            .Gains.Where(gain => gain.GuildId == _guild)
+            .MaxAsync(gain => (long?)gain.MessageId, cancellationToken);
         var last = (ulong)Math.Max(lastRoll ?? 0, lastGain ?? 0);
 
-        // Nothing Saved Yet Reads The Channel From Its Start
+        // Nothing Saved In This Server Yet Reads From The Start
         return last == 0
             ? channelId
             : Math.Max(
@@ -251,6 +265,17 @@ public sealed class RollWatcher(
 
     private void Import(DiscordMessage message, CancellationToken cancellationToken)
     {
+        // History Adds Players, Only Live Messages Rename Them
+        if (!message.AuthorIsBot)
+        {
+            NotePlayer(
+                message.AuthorId,
+                message.AuthorName,
+                message.AuthorDisplayName ?? message.AuthorName,
+                live: false
+            );
+        }
+
         // A Claimed Card Reads As Rolled, Then Claimed
         var owner =
             message.EditedAt is not null && MudaeText.WasClaimable(message.Content, message.Embed)
@@ -307,27 +332,43 @@ public sealed class RollWatcher(
             return null;
         }
 
+        // A Player Without A Claim Left Raced Nobody
+        if (MudaeText.NoClaimUser(message.Content) is { } refused)
+        {
+            DropTries(refused);
+            return null;
+        }
+
         if (MudaeText.ParseCard(message.Embed) is not { } card)
         {
             return null;
         }
 
-        // Skip $mk Cards And Cards Nobody Rolled
+        // Skip Cards Nobody Rolled, Owned Ones Count As Rolls
         var roller = message.SlashUser ?? TakeCommand(_rollCommands, message.SentAt);
-        return card.Owner is not null || roller is null
+        return roller is null
             ? null
             : new Roll
             {
+                GuildId = _guild,
                 Id = (long)message.Id,
                 Name = Cut(card.Name, KakeRankContext.NameLength),
                 Kakera = card.Kakera,
                 RolledBy = PlayerOf(roller),
                 RolledAt = message.SentAt,
+                OwnedBy = card.Owner is null ? null : PlayerOf(card.Owner),
             };
     }
 
     private void Open(Roll roll, CancellationToken cancellationToken)
     {
+        // An Owned Card Can Never Be Claimed
+        if (roll.OwnedBy is not null)
+        {
+            Save(roll);
+            return;
+        }
+
         lock (_gate)
         {
             if (!_openRolls.TryAdd((ulong)roll.Id, roll))
@@ -336,16 +377,21 @@ public sealed class RollWatcher(
             }
 
             // Claim Tries Count Until The Window Ends, Late Losers Included
-            var expired = time.GetUtcNow() - s_claimWindow;
-            foreach (var old in _watched.Where(card => card.Value.RolledAt < expired).ToList())
-            {
-                _watched.Remove(old.Key);
-            }
-
             _watched[(ulong)roll.Id] = (roll.RolledAt, []);
         }
 
         _ = ResolveLaterAsync(roll, cancellationToken);
+    }
+
+    private void DropTries(ulong userId)
+    {
+        lock (_gate)
+        {
+            foreach (var (_, tries) in _watched.Values)
+            {
+                tries.Remove(userId);
+            }
+        }
     }
 
     private void Edit(DiscordMessage message)
@@ -371,20 +417,53 @@ public sealed class RollWatcher(
         }
 
         Settle(roll, owner, message.EditedAt);
+        _ = ShoutClaimAsync(roll);
     }
 
     private void Settle(Roll roll, string owner, DateTimeOffset? editedAt)
     {
-        // An Edit Long After The Card Has No Claim Time
-        var milliseconds = Math.Round(
-            ((editedAt ?? time.GetUtcNow()) - roll.RolledAt).TotalMilliseconds
-        );
         roll.ClaimedBy = PlayerOf(owner);
+        var edited = Math.Round(((editedAt ?? time.GetUtcNow()) - roll.RolledAt).TotalMilliseconds);
+
+        // The Winner's Own Reaction Times The Claim, Else Mudae's Edit
+        int? reacted;
+        lock (_gate)
+        {
+            reacted = _watched.TryGetValue((ulong)roll.Id, out var card)
+                ? card
+                    .Tries.Values.Where(attempt => attempt.Player == roll.ClaimedBy)
+                    .Min(attempt => (int?)attempt.Milliseconds)
+                : null;
+        }
+
+        var milliseconds = reacted is { } reaction && reaction <= edited ? reaction : edited;
+
+        // An Edit Long After The Card Has No Claim Time
         roll.ClaimMilliseconds =
             milliseconds >= 0 && milliseconds <= s_claimWindow.TotalMilliseconds
                 ? (int)milliseconds
                 : null;
         Save(roll);
+    }
+
+    private async Task ShoutClaimAsync(Roll claim)
+    {
+        // Fire And Forget, So Every Failure Is Caught Here
+        try
+        {
+            // Just The Speed Under The Card, The Owner's Ask
+            if (
+                claim.ClaimMilliseconds is { } milliseconds
+                && time.GetUtcNow() - claim.RolledAt <= s_roastAge
+            )
+            {
+                await reply((ulong)claim.Id, $"Claimed in {Formatter.FormatSeconds(milliseconds)}");
+            }
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning("Failed To Post A Claim With {Type}", exception.GetType().Name);
+        }
     }
 
     private async Task ResolveLaterAsync(Roll roll, CancellationToken cancellationToken)
@@ -394,12 +473,23 @@ public sealed class RollWatcher(
         {
             var left = s_claimWindow - (time.GetUtcNow() - roll.RolledAt);
             await Task.Delay(left > s_replayGrace ? left : s_replayGrace, time, cancellationToken);
+            bool unclaimed;
+            List<Attempt> tries;
             lock (_gate)
             {
-                if (!_openRolls.Remove((ulong)roll.Id))
-                {
-                    return;
-                }
+                unclaimed = _openRolls.Remove((ulong)roll.Id);
+                tries = _watched.Remove((ulong)roll.Id, out var card) ? [.. card.Tries.Values] : [];
+            }
+
+            // The Window Is Over, So Every Try Is Known
+            foreach (var attempt in tries)
+            {
+                Save(attempt);
+            }
+
+            if (!unclaimed)
+            {
+                return;
             }
 
             Save(roll);
@@ -456,6 +546,35 @@ public sealed class RollWatcher(
                 roast,
                 Formatter.FormatName(worst.Name),
                 Formatter.FormatKakera(worst.Kakera)
+            )
+        );
+    }
+
+    private void NotePlayer(ulong userId, string username, string displayName, bool live)
+    {
+        // Saved Once, Again When A Live Name Changes
+        lock (_gate)
+        {
+            if (
+                _players.TryGetValue(userId, out var known)
+                && (!live || known == (username, displayName))
+            )
+            {
+                return;
+            }
+
+            _players[userId] = (username, displayName);
+        }
+
+        Save(
+            new PlayerSeen(
+                new Player
+                {
+                    Id = (long)userId,
+                    Username = Cut(username, KakeRankContext.PlayerLength),
+                    DisplayName = Cut(displayName, KakeRankContext.PlayerLength),
+                },
+                live
             )
         );
     }
@@ -542,10 +661,15 @@ public sealed class RollWatcher(
     private void CountGains(DiscordMessage message, bool isNew)
     {
         // Button Clicks, Divorces And Daily Kakera, Each Line Once
-        List<(string Player, int Amount)> gains = [.. MudaeText.KakeraGains(message.Content)];
+        List<(string Player, int Amount, GainSource Source)> gains =
+        [
+            .. MudaeText
+                .KakeraGains(message.Content)
+                .Select(gain => (gain.Player, gain.Amount, GainSource.Click)),
+        ];
         if (MudaeText.Divorce(message.Content) is { } divorce)
         {
-            gains.Add(divorce);
+            gains.Add((divorce.Player, divorce.Amount, GainSource.Divorce));
         }
 
         // Only A New Answer Takes A Waiting Command
@@ -555,7 +679,7 @@ public sealed class RollWatcher(
             && DailyOwner(message) is { } owner
         )
         {
-            gains.Add((owner, daily));
+            gains.Add((owner, daily, GainSource.Daily));
         }
 
         for (var line = 0; line < gains.Count; line++)
@@ -563,10 +687,12 @@ public sealed class RollWatcher(
             Save(
                 new Gain
                 {
+                    GuildId = _guild,
                     MessageId = (long)message.Id,
                     Line = line,
                     Player = PlayerOf(gains[line].Player),
                     Amount = gains[line].Amount,
+                    Source = gains[line].Source,
                     GainedAt = message.SentAt,
                 }
             );
@@ -599,6 +725,15 @@ public sealed class RollWatcher(
             {
                 if (await SaveAsync([row]) is { } failure && !IsDuplicate(failure))
                 {
+                    // An Outage Passes, So The Row Waits Instead Of Vanishing
+                    var tries = _failures.GetValueOrDefault(row) + 1;
+                    if (tries < SaveTries)
+                    {
+                        _failures[row] = tries;
+                        _ = RetryLaterAsync(row);
+                        continue;
+                    }
+
                     logger.LogWarning(
                         "Failed To Save A {Row} With {Type}",
                         row.GetType().Name,
@@ -606,9 +741,17 @@ public sealed class RollWatcher(
                     );
                 }
 
+                _failures.Remove(row);
                 Interlocked.Decrement(ref _unsaved);
             }
         }
+    }
+
+    private async Task RetryLaterAsync(object row)
+    {
+        // Still Counted As Unsaved, So Recaps Wait For It
+        await Task.Delay(s_retryPause, time);
+        _rows.Writer.TryWrite(row);
     }
 
     private async Task<Exception?> SaveAsync(IReadOnlyList<object> rows)
@@ -617,6 +760,7 @@ public sealed class RollWatcher(
         try
         {
             await using var context = await contextFactory.CreateDbContextAsync();
+            await SavePlayersAsync(context, rows);
             context.AddRange(await UnsavedAsync(context, rows));
             await context.SaveChangesAsync();
             return null;
@@ -659,6 +803,11 @@ public sealed class RollWatcher(
         var keys = new HashSet<(long Id, int Line)>();
         foreach (var row in rows)
         {
+            if (row is PlayerSeen)
+            {
+                continue;
+            }
+
             // Claim Tries Are Live Only, Never Replayed
             if (row is Attempt)
             {
@@ -679,6 +828,53 @@ public sealed class RollWatcher(
         return unsaved;
     }
 
+    private static async Task SavePlayersAsync(KakeRankContext context, IReadOnlyList<object> rows)
+    {
+        // History Adds, Live Names Update, Renames Take Their Rows
+        foreach (var (player, live) in rows.OfType<PlayerSeen>())
+        {
+            var saved = await context.Players.FindAsync(player.Id);
+            if (saved is null)
+            {
+                context.Players.Add(player);
+                continue;
+            }
+
+            if (!live)
+            {
+                continue;
+            }
+
+            if (saved.Username != player.Username)
+            {
+                await RenameAsync(context, saved.Username, player.Username);
+            }
+
+            saved.Username = player.Username;
+            saved.DisplayName = player.DisplayName;
+        }
+    }
+
+    private static async Task RenameAsync(KakeRankContext context, string from, string to)
+    {
+        // Rows Hold Mudae's Username, So They Follow The New One
+        await context
+            .Rolls.Where(roll => roll.RolledBy == from)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(roll => roll.RolledBy, to));
+        await context
+            .Rolls.Where(roll => roll.ClaimedBy == from)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(roll => roll.ClaimedBy, to));
+        await context
+            .Rolls.Where(roll => roll.OwnedBy == from)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(roll => roll.OwnedBy, to));
+        await context
+            .Gains.Where(gain => gain.Player == from)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(gain => gain.Player, to));
+        await context
+            .Attempts.Where(attempt => attempt.Player == from)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(attempt => attempt.Player, to));
+    }
+
     private static bool IsDuplicate(Exception exception)
     {
         return exception
@@ -690,7 +886,9 @@ public sealed class RollWatcher(
         return text.Length <= length ? text : text[..length];
     }
 
-    private static string PlayerOf(string name)
+    private sealed record PlayerSeen(Player Player, bool Live);
+
+    public static string PlayerOf(string name)
     {
         return name.Equals(LockedAccount, StringComparison.OrdinalIgnoreCase)
             ? NewAccount

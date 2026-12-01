@@ -11,6 +11,8 @@ public sealed class KakeRankContext(DbContextOptions<KakeRankContext> options) :
 
     public DbSet<Attempt> Attempts => Set<Attempt>();
 
+    public DbSet<Player> Players => Set<Player>();
+
     // Its Own Schema, So It Can Share LetsWatch's Database
     public const string Schema = "kakerank";
 
@@ -22,13 +24,22 @@ public sealed class KakeRankContext(DbContextOptions<KakeRankContext> options) :
     {
         modelBuilder.HasDefaultSchema(Schema);
 
-        // Every Board Reads A Time Range, Seen Reads A Name
-        modelBuilder.Entity<Roll>().HasIndex(roll => roll.RolledAt);
+        // Boards Read A Server's Time Range, Seen A Name
+        modelBuilder.Entity<Roll>().HasIndex(roll => new { roll.GuildId, roll.RolledAt });
         modelBuilder.Entity<Roll>().HasIndex(roll => roll.Name);
         modelBuilder.Entity<Roll>().Property(roll => roll.Name).HasMaxLength(NameLength);
         modelBuilder.Entity<Roll>().Property(roll => roll.RolledBy).HasMaxLength(PlayerLength);
         modelBuilder.Entity<Roll>().Property(roll => roll.ClaimedBy).HasMaxLength(PlayerLength);
-        modelBuilder.Entity<Gain>().HasIndex(gain => gain.GainedAt);
+        modelBuilder.Entity<Roll>().Property(roll => roll.OwnedBy).HasMaxLength(PlayerLength);
+        modelBuilder
+            .Entity<Player>()
+            .Property(player => player.Username)
+            .HasMaxLength(PlayerLength);
+        modelBuilder
+            .Entity<Player>()
+            .Property(player => player.DisplayName)
+            .HasMaxLength(PlayerLength);
+        modelBuilder.Entity<Gain>().HasIndex(gain => new { gain.GuildId, gain.GainedAt });
 
         // Each Payout Line Is Saved Once, Replays And Edits Included
         modelBuilder.Entity<Gain>().HasIndex(gain => new { gain.MessageId, gain.Line }).IsUnique();

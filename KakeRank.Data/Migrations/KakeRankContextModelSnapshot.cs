@@ -16,7 +16,7 @@ partial class KakeRankContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261126183500_Attempts";
+    public override string LastMigrationId => "20261130105420_Servers";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -65,6 +65,8 @@ partial class KakeRankContextModelSnapshot : ModelSnapshot
 
                 b.Property<DateTimeOffset>("GainedAt").HasColumnType("datetimeoffset");
 
+                b.Property<long>("GuildId").HasColumnType("bigint");
+
                 b.Property<int>("Line").HasColumnType("int");
 
                 b.Property<long>("MessageId").HasColumnType("bigint");
@@ -74,13 +76,37 @@ partial class KakeRankContextModelSnapshot : ModelSnapshot
                     .HasMaxLength(64)
                     .HasColumnType("nvarchar(64)");
 
+                b.Property<int>("Source").HasColumnType("int");
+
                 b.HasKey("Id");
 
-                b.HasIndex("GainedAt");
+                b.HasIndex("GuildId", "GainedAt");
 
                 b.HasIndex("MessageId", "Line").IsUnique();
 
                 b.ToTable("Gains", "kakerank");
+            }
+        );
+
+        modelBuilder.Entity(
+            "KakeRank.Data.Models.Player",
+            b =>
+            {
+                b.Property<long>("Id").HasColumnType("bigint");
+
+                b.Property<string>("DisplayName")
+                    .IsRequired()
+                    .HasMaxLength(64)
+                    .HasColumnType("nvarchar(64)");
+
+                b.Property<string>("Username")
+                    .IsRequired()
+                    .HasMaxLength(64)
+                    .HasColumnType("nvarchar(64)");
+
+                b.HasKey("Id");
+
+                b.ToTable("Players", "kakerank");
             }
         );
 
@@ -94,12 +120,16 @@ partial class KakeRankContextModelSnapshot : ModelSnapshot
 
                 b.Property<string>("ClaimedBy").HasMaxLength(64).HasColumnType("nvarchar(64)");
 
+                b.Property<long>("GuildId").HasColumnType("bigint");
+
                 b.Property<int>("Kakera").HasColumnType("int");
 
                 b.Property<string>("Name")
                     .IsRequired()
                     .HasMaxLength(200)
                     .HasColumnType("nvarchar(200)");
+
+                b.Property<string>("OwnedBy").HasMaxLength(64).HasColumnType("nvarchar(64)");
 
                 b.Property<DateTimeOffset>("RolledAt").HasColumnType("datetimeoffset");
 
@@ -112,7 +142,7 @@ partial class KakeRankContextModelSnapshot : ModelSnapshot
 
                 b.HasIndex("Name");
 
-                b.HasIndex("RolledAt");
+                b.HasIndex("GuildId", "RolledAt");
 
                 b.ToTable("Rolls", "kakerank");
             }

@@ -24,33 +24,33 @@ public sealed class KakeRankBot(
 
     private const int HistoryPage = 100;
 
+    // Three, Two, One, Two Dots, Until The Answer Comes
+    private static readonly string[] s_loading =
+    [
+        "Loading ...",
+        "Loading ..",
+        "Loading .",
+        "Loading ..",
+    ];
+    private static readonly TimeSpan s_loadingPace = TimeSpan.FromMilliseconds(300);
+    private const string FailedText = "Could not read the stats, try again in a moment";
+    private const string BusyText = "Still reading this server's history, try again in a minute";
+
     // A Thousand Messages After The Recap Time Are Searched
     private const int RecapPages = 10;
 
     // ponytail: deletes older than the cache have no author
     private const int MessageCache = 1000;
 
-    // Cards Link To Their Roll In The Channel
-    private readonly Leaderboard _leaderboard = new(
-        contextFactory,
-        TimeProvider.System,
-        $"https://discord.com/channels/{configuration["Discord:GuildId"]}/{configuration["Discord:ChannelId"]}/"
-    );
-    private bool _registered;
+    private bool _profileChecked;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var token = configuration["Discord:Token"];
-        var channelId = configuration.GetValue<ulong>("Discord:ChannelId");
-
-        // The Recap Goes To Chat, Shoutouts Stay With The Card
-        var recapChannelId = configuration.GetValue("Discord:RecapChannelId", channelId);
-
-        // Divorces And Daily Kakera Moved To The Harem Channel
-        var haremChannelId = configuration.GetValue<ulong>("Discord:HaremChannelId");
-        if (string.IsNullOrWhiteSpace(token) || channelId == 0)
+        var servers = configuration.GetSection("Discord:Servers").Get<ServerSettings[]>() ?? [];
+        if (string.IsNullOrWhiteSpace(token) || servers.Length == 0)
         {
-            logger.LogWarning("Skipped Discord, No Token Or Channel Set");
+            logger.LogWarning("Skipped Discord, No Token Or Server Set");
             return;
         }
 
@@ -71,13 +71,35 @@ public sealed class KakeRankBot(
                 MessageCacheSize = MessageCache,
             }
         );
-        var watcher = new RollWatcher(
-            contextFactory,
-            logger,
-            TimeProvider.System,
-            (messageId, text) => ReplyAsync(client, channelId, messageId, text),
-            channelId
+
+        // Each Server Its Own Watcher And Board, Only Players Shared
+        var guilds = servers.ToDictionary(
+            server => server.GuildId,
+            server => new Guild(
+                server,
+                new RollWatcher(
+                    contextFactory,
+                    logger,
+                    TimeProvider.System,
+                    (messageId, text) => ReplyAsync(client, server.RollChannelId, messageId, text),
+                    server.RollChannelId,
+                    server.GuildId
+                ),
+                new Leaderboard(
+                    contextFactory,
+                    TimeProvider.System,
+                    $"https://discord.com/channels/{server.GuildId}/{server.RollChannelId}/",
+                    server.GuildId
+                )
+            )
         );
+        var watched = guilds
+            .Values.SelectMany(guild =>
+                new[] { guild.Server.RollChannelId, guild.Server.HaremChannelId }
+                    .Where(channelId => channelId != 0)
+                    .Select(channelId => (channelId, guild))
+            )
+            .ToDictionary(pair => pair.channelId, pair => pair.guild);
         client.Log += message =>
         {
             if (message.Severity <= LogSeverity.Warning)
@@ -95,9 +117,18 @@ public sealed class KakeRankBot(
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.Ready += () =>
         {
-            if (client.GetChannel(channelId) is null || client.GetChannel(recapChannelId) is null)
+            foreach (var server in servers)
             {
-                logger.LogWarning("Found No Roll Or Recap Channel, Check The Server");
+                if (
+                    client.GetChannel(server.RollChannelId) is null
+                    || client.GetChannel(server.RecapChannel) is null
+                )
+                {
+                    logger.LogWarning(
+                        "Found No Roll Or Recap Channel In Server {Guild}",
+                        server.GuildId
+                    );
+                }
             }
 
             ready.TrySetResult();
@@ -105,14 +136,38 @@ public sealed class KakeRankBot(
         };
 
         // Live Messages Wait Until The Missed History Is Read
-        watcher.HoldLive();
-        client.GuildAvailable += guild => RegisterAsync(client, guild, channelId);
+        foreach (var guild in guilds.Values)
+        {
+            guild.Watcher.HoldLive();
+        }
+
+        client.GuildAvailable += guild =>
+            guilds.ContainsKey(guild.Id) ? RegisterAsync(client, guild) : Task.CompletedTask;
         client.MessageReceived += message =>
             Handle(() =>
             {
-                if (message.Channel.Id == channelId || message.Channel.Id == haremChannelId)
+                // Servers Without Settings Are Ignored
+                if (
+                    message.Channel is not IGuildChannel channel
+                    || !guilds.TryGetValue(channel.GuildId, out var guild)
+                )
                 {
-                    watcher.OnMessage(MessageOf(message), stoppingToken);
+                    return;
+                }
+
+                // Everyone Seen Live Keeps Their Display Name Current
+                if (!message.Author.IsBot)
+                {
+                    guild.Watcher.OnPlayer(
+                        message.Author.Id,
+                        message.Author.Username,
+                        DisplayNameOf(message.Author)
+                    );
+                }
+
+                if (watched.ContainsKey(message.Channel.Id))
+                {
+                    guild.Watcher.OnMessage(MessageOf(message), stoppingToken);
                 }
 
                 // Answers Run Apart, A Slow Database Never Holds The Gateway
@@ -122,41 +177,57 @@ public sealed class KakeRankBot(
                     && Leaderboard.CommandOf(message.Content ?? "") is var (name, argument)
                 )
                 {
-                    _ = AnswerAsync(command, name, argument, recapChannelId, stoppingToken);
+                    // A Tagged Player Reads As Their Username
+                    var named = message.MentionedUsers.Aggregate(
+                        argument,
+                        (text, user) =>
+                            text.Replace(
+                                MentionUtils.MentionUser(user.Id),
+                                user.Username,
+                                StringComparison.Ordinal
+                            )
+                    );
+                    _ = AnswerAsync(guild, command, name, named, stoppingToken);
                 }
             });
         client.ReactionAdded += (message, channel, reaction) =>
             Handle(() =>
             {
                 if (
-                    channel.Id == channelId
+                    watched.TryGetValue(channel.Id, out var guild)
+                    && channel.Id == guild.Server.RollChannelId
                     && reaction.User is { IsSpecified: true, Value.IsBot: false }
                 )
                 {
-                    watcher.OnReaction(message.Id, reaction.User.Value.Username);
+                    var user = reaction.User.Value;
+                    guild.Watcher.OnPlayer(user.Id, user.Username, DisplayNameOf(user));
+                    guild.Watcher.OnReaction(message.Id, user.Id, user.Username);
                 }
             });
         client.MessageUpdated += (_, message, channel) =>
             Handle(() =>
             {
-                if (channel.Id == channelId)
+                if (
+                    watched.TryGetValue(channel.Id, out var guild)
+                    && channel.Id == guild.Server.RollChannelId
+                )
                 {
-                    watcher.OnEdit(MessageOf(message));
+                    guild.Watcher.OnEdit(MessageOf(message));
                 }
             });
 
-        client.MessageDeleted += (message, _) => Handle(() => OnDeleted(message));
+        client.MessageDeleted += (message, _) => Handle(() => OnDeleted(guilds, message));
         client.MessagesBulkDeleted += (messages, _) =>
             Handle(() =>
             {
                 foreach (var message in messages)
                 {
-                    OnDeleted(message);
+                    OnDeleted(guilds, message);
                 }
             });
 
         client.SlashCommandExecuted += command =>
-            Guarded(() => command.RespondAsync(embed: Leaderboard.Help(recapChannelId)));
+            Guarded(() => command.RespondAsync(embed: Leaderboard.Help()));
 
         // A Refused Token Must Never Take The Site Down
         try
@@ -171,25 +242,23 @@ public sealed class KakeRankBot(
         }
 
         logger.LogInformation("Signed In To Discord");
-        var imported = ImportHistoryAsync(
-            client,
-            watcher,
-            [channelId, haremChannelId],
-            ready.Task,
-            stoppingToken
-        );
         await Task.WhenAll(
-            watcher.WriteAsync(stoppingToken),
-            imported,
-            PostRecapsAsync(client, watcher, recapChannelId, imported, stoppingToken)
+            guilds.Values.Select(async guild =>
+            {
+                var imported = ImportHistoryAsync(client, guild, ready.Task, stoppingToken);
+                await Task.WhenAll(
+                    guild.Watcher.WriteAsync(stoppingToken),
+                    imported,
+                    PostRecapsAsync(client, guild, imported, stoppingToken)
+                );
+            })
         );
         await client.StopAsync();
     }
 
     private async Task ImportHistoryAsync(
         DiscordSocketClient client,
-        RollWatcher watcher,
-        ulong[] channelIds,
+        Guild guild,
         Task ready,
         CancellationToken stoppingToken
     )
@@ -197,23 +266,30 @@ public sealed class KakeRankBot(
         // Everything Since The Last Saved Message, One Channel After Another
         try
         {
-            var history = channelIds
+            var history = new[] { guild.Server.RollChannelId, guild.Server.HaremChannelId }
                 .Where(channelId => channelId != 0)
-                .Select(channelId => HistoryAsync(client, watcher, channelId, ready, stoppingToken))
+                .Select(channelId =>
+                    HistoryAsync(client, guild.Watcher, channelId, ready, stoppingToken)
+                )
                 .Aggregate(AsyncEnumerable.Concat);
-            var count = await watcher.ImportAsync(history, stoppingToken);
+            var count = await guild.Watcher.ImportAsync(history, stoppingToken);
             if (logger.IsEnabled(LogLevel.Information))
             {
                 logger.LogInformation(
-                    "Imported {Count} Messages Of History",
-                    Formatter.FormatNumber(count)
+                    "Imported {Count} Messages Of History In Server {Guild}",
+                    Formatter.FormatNumber(count),
+                    guild.Server.GuildId
                 );
             }
         }
         catch (OperationCanceledException) { }
         catch (Exception exception)
         {
-            logger.LogWarning("Failed To Import History With {Type}", exception.GetType().Name);
+            logger.LogWarning(
+                "Failed To Import History In Server {Guild} With {Type}",
+                guild.Server.GuildId,
+                exception.GetType().Name
+            );
         }
     }
 
@@ -265,8 +341,7 @@ public sealed class KakeRankBot(
 
     private async Task PostRecapsAsync(
         DiscordSocketClient client,
-        RollWatcher watcher,
-        ulong channelId,
+        Guild guild,
         Task imported,
         CancellationToken stoppingToken
     )
@@ -275,20 +350,21 @@ public sealed class KakeRankBot(
         {
             // The First Recap Waits Until History Is Saved
             await imported;
-            await watcher.SavedAsync(stoppingToken);
+            await guild.Watcher.SavedAsync(stoppingToken);
+            guild.Ready.TrySetResult();
             while (true)
             {
                 // A Recap Missed While Offline Or Importing Comes Now
                 var recapAt = Leaderboard.LastRecapAt(DateTimeOffset.UtcNow);
                 await Guarded(() =>
-                    PostRecapAsync(client, channelId, recapAt, weekly: false, stoppingToken)
+                    PostRecapAsync(client, guild, recapAt, weekly: false, stoppingToken)
                 );
 
                 // Sunday's Recap Time Also Brings The Week's
                 if (Leaderboard.IsWeekly(recapAt))
                 {
                     await Guarded(() =>
-                        PostRecapAsync(client, channelId, recapAt, weekly: true, stoppingToken)
+                        PostRecapAsync(client, guild, recapAt, weekly: true, stoppingToken)
                     );
                 }
 
@@ -300,16 +376,22 @@ public sealed class KakeRankBot(
 
     private async Task PostRecapAsync(
         DiscordSocketClient client,
-        ulong channelId,
+        Guild guild,
         DateTimeOffset recapAt,
         bool weekly,
         CancellationToken stoppingToken
     )
     {
         var title = Leaderboard.RecapTitle(weekly);
-        if (await client.Rest.GetChannelAsync(channelId) is not IMessageChannel channel)
+        if (
+            await client.Rest.GetChannelAsync(guild.Server.RecapChannel)
+            is not IMessageChannel channel
+        )
         {
-            logger.LogWarning("Skipped The Recap, Recap Channel Not Found");
+            logger.LogWarning(
+                "Skipped The Recap In Server {Guild}, Recap Channel Not Found",
+                guild.Server.GuildId
+            );
             return;
         }
 
@@ -345,31 +427,38 @@ public sealed class KakeRankBot(
             after = messages.Max(message => message.Id);
         }
 
-        if (await _leaderboard.RecapAsync(weekly, stoppingToken) is { } recap)
+        if (await guild.Board.RecapAsync(weekly, stoppingToken) is { } recap)
         {
             await channel.SendMessageAsync(embed: recap);
             if (logger.IsEnabled(LogLevel.Information))
             {
-                logger.LogInformation("Posted The {Title}", title);
+                logger.LogInformation(
+                    "Posted The {Title} In Server {Guild}",
+                    title,
+                    guild.Server.GuildId
+                );
             }
         }
     }
 
-    private async Task RegisterAsync(DiscordSocketClient client, SocketGuild guild, ulong channelId)
+    private async Task RegisterAsync(DiscordSocketClient client, SocketGuild guild)
     {
-        if (_registered || guild.GetChannel(channelId) is null)
-        {
-            return;
-        }
-
         // Server Commands Show At Once, Global Ones Take An Hour
         await Guarded(async () =>
         {
             await guild.BulkOverwriteApplicationCommandAsync([Leaderboard.HelpCommand()]);
-            _registered = true;
-            logger.LogInformation("Registered The Help Command");
+            if (logger.IsEnabled(LogLevel.Information))
+            {
+                logger.LogInformation("Registered The Help Command In Server {Guild}", guild.Id);
+            }
 
-            // The Profile Lists The Commands, Like Mudae's
+            // The Profile Lists The Commands, Like Mudae's, Checked Once
+            if (_profileChecked)
+            {
+                return;
+            }
+
+            _profileChecked = true;
             var application = await client.GetApplicationInfoAsync();
             if (application.Description != Leaderboard.About)
             {
@@ -382,40 +471,98 @@ public sealed class KakeRankBot(
     }
 
     private async Task AnswerAsync(
+        Guild guild,
         IUserMessage message,
         string command,
         string argument,
-        ulong recapChannelId,
         CancellationToken stoppingToken
     )
     {
         // Fire And Forget, So Every Failure Is Caught Here
         var reply = new MessageReference(message.Id, failIfNotExists: false);
+        IUserMessage? answer = null;
         try
         {
-            var embed = await _leaderboard.AnswerAsync(
-                command,
-                argument,
-                recapChannelId,
-                stoppingToken
-            );
-            await message.Channel.SendMessageAsync(
-                embed: embed,
+            // Half Read History Would Show Wrong Numbers, So Say So
+            if (Leaderboard.ReadsHistory(command) && !guild.Ready.Task.IsCompleted)
+            {
+                await message.Channel.SendMessageAsync(
+                    BusyText,
+                    allowedMentions: AllowedMentions.None,
+                    messageReference: reply
+                );
+                return;
+            }
+
+            // The Loading Reply Shows At Once, The Answer Replaces It
+            answer = await message.Channel.SendMessageAsync(
+                s_loading[0],
                 allowedMentions: AllowedMentions.None,
                 messageReference: reply
             );
+            using var loaded = new CancellationTokenSource();
+            var dots = AnimateAsync(answer, loaded.Token);
+            Embed embed;
+            try
+            {
+                embed = await guild.Board.AnswerAsync(
+                    command,
+                    argument,
+                    message.Author.Username,
+                    stoppingToken
+                );
+            }
+            finally
+            {
+                // The Last Dot Lands Before The Answer, Never After
+                await loaded.CancelAsync();
+                await dots;
+            }
+
+            await answer.ModifyAsync(properties =>
+            {
+                properties.Content = "";
+                properties.Embed = embed;
+            });
         }
         catch (Exception exception)
         {
             logger.LogWarning("Failed To Answer A Command With {Type}", exception.GetType().Name);
-            await Guarded(() =>
-                message.Channel.SendMessageAsync(
-                    "Could not read the stats, try again in a moment",
-                    allowedMentions: AllowedMentions.None,
-                    messageReference: reply
-                )
-            );
+            await Guarded(async () =>
+            {
+                if (answer is null)
+                {
+                    await message.Channel.SendMessageAsync(
+                        FailedText,
+                        allowedMentions: AllowedMentions.None,
+                        messageReference: reply
+                    );
+                }
+                else
+                {
+                    await answer.ModifyAsync(properties => properties.Content = FailedText);
+                }
+            });
         }
+    }
+
+    private static async Task AnimateAsync(
+        IUserMessage loading,
+        CancellationToken cancellationToken
+    )
+    {
+        // A Missed Dot Is Harmless, The Answer Replaces Them All
+        try
+        {
+            // Discord Allows 5 Edits A Second, Three Leave Room
+            for (var step = 1; ; step++)
+            {
+                await Task.Delay(s_loadingPace, cancellationToken);
+                var text = s_loading[step % s_loading.Length];
+                await loading.ModifyAsync(properties => properties.Content = text);
+            }
+        }
+        catch (Exception) { }
     }
 
     private static async Task ReplyAsync(
@@ -435,13 +582,21 @@ public sealed class KakeRankBot(
         }
     }
 
-    private void OnDeleted(Cacheable<IMessage, ulong> message)
+    private static void OnDeleted(
+        Dictionary<ulong, Guild> guilds,
+        Cacheable<IMessage, ulong> message
+    )
     {
         // Discord Names No Author, Only A Cached Message Has One
-        if (message is { HasValue: true, Value.Author.IsBot: false })
+        if (
+            message is { HasValue: true, Value.Author.IsBot: false }
+            && message.Value.Channel is IGuildChannel channel
+            && guilds.TryGetValue(channel.GuildId, out var guild)
+        )
         {
-            _leaderboard.OnDelete(
+            guild.Board.OnDelete(
                 message.Value.Author.Username,
+                DisplayNameOf(message.Value.Author),
                 message.Value.Channel.Id,
                 message.Value.Content ?? ""
             );
@@ -467,8 +622,15 @@ public sealed class KakeRankBot(
                 ),
             (message as IUserMessage)?.InteractionMetadata?.User?.Username,
             message.EditedTimestamp,
-            message.Channel.Id
+            message.Channel.Id,
+            DisplayNameOf(message.Author)
         );
+    }
+
+    private static string DisplayNameOf(IUser user)
+    {
+        // The Server Nickname, Then The Global Name, Then The Username
+        return (user as IGuildUser)?.DisplayName ?? user.GlobalName ?? user.Username;
     }
 
     private Task Handle(Action work)
@@ -498,5 +660,12 @@ public sealed class KakeRankBot(
         {
             logger.LogWarning("Failed To Reach Discord With {Type}", exception.GetType().Name);
         }
+    }
+
+    private sealed record Guild(ServerSettings Server, RollWatcher Watcher, Leaderboard Board)
+    {
+        // Set Once History Is Read And Saved
+        public TaskCompletionSource Ready { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }

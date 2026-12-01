@@ -127,6 +127,21 @@ public static partial class MudaeText
             : null;
     }
 
+    public static ulong? NoClaimUser(string? content)
+    {
+        // A Reaction From Someone Without A Claim Left
+        return
+            NoClaim().Match(Normalize(content)) is { Success: true } reply
+            && ulong.TryParse(
+                reply.Groups["user"].Value,
+                NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out var user
+            )
+            ? user
+            : null;
+    }
+
     public static IReadOnlyList<(string Player, int Amount)> KakeraGains(string? content)
     {
         return
@@ -167,6 +182,12 @@ public static partial class MudaeText
 
     [GeneratedRegex(@"^(?<owner>[^,\n]{1,64}), the roulette is limited", RegexOptions.IgnoreCase)]
     private static partial Regex RollLimit();
+
+    [GeneratedRegex(
+        @"^<@!?(?<user>\d+)>, for this server, you can claim once per interval",
+        RegexOptions.IgnoreCase
+    )]
+    private static partial Regex NoClaim();
 
     [GeneratedRegex(@"(?<player>[\w.]+)\s*\+(?<amount>\d[\d,.]*)\s*\(\$k\)")]
     private static partial Regex KakeraGain();
@@ -293,6 +314,11 @@ public static partial class MudaeText
             && RollLimitOwner("**yeldosh**, the roulette is limited to 16 uses per hour.")
                 == "yeldosh"
             && RollLimitOwner("yeldosh, you can claim right now!") is null
+            && NoClaimUser(
+                "<@424242>, For this server, you can claim once per interval of 3h. The next interval begins in **34** min."
+            ) == 424242
+            && NoClaimUser("**vinsmokefigo**, you can't claim for another **35** min.") is null
+            && NoClaimUser("yeldosh, you can claim right now!") is null
             && IsRollCommand("$wa")
             && IsRollCommand("$MK extra")
             && IsRollCommand("  $wa\nplease")

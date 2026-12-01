@@ -9,7 +9,8 @@ public sealed record DiscordMessage(
     MessageEmbed? Embed,
     string? SlashUser,
     DateTimeOffset? EditedAt,
-    ulong ChannelId = 0
+    ulong ChannelId = 0,
+    string? AuthorDisplayName = null
 )
 {
     // Discord Snowflakes Count From The Start Of 2015
