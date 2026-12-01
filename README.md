@@ -1,7 +1,5 @@
 # KakeRank
 
-A Discord bot that turns your server's Mudae rolls into leaderboards, daily and weekly recaps and a little friendly roasting.
-
 ## Features
 - `!board` shows today's fastest claims, who got sniped, the best cards, most steals and most kakera earned; `!board all` shows the records of all time
 - `!seen Naruto` tells when a character was last rolled, by whom and who got it

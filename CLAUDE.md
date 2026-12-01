@@ -10,7 +10,7 @@ A small Discord bot for the owner's servers, A.T.F.P.A. first and their test ser
 
 Packages: Discord.Net 3.20.2, EF Core SqlServer 11.0.0, `Microsoft.Data.SqlClient.Extensions.Azure` 7.1.1 (managed identity sign in), EF Core Design 11.0.0 for Debug only. .NET 11 like LetsClip and SniperSuf. No Serilog: the console log is all App Service shows and all a bot this size needs.
 
-The repository is private on GitHub (`poolfullofmilk/KakeRank`, since 25 November 2026), with the README in LetsClip's form (title, tagline, Features, Quick start, Important, Technical details, sentence case) and MIT, the same `LICENSE.txt` as LetsControl (`Copyright (c) 2026 poolfullofmilk`), the owner's ask of 27 November 2026 (GPL-3.0 from AFK-Assist until then). It has no picture yet: a screenshot of the embeds would show the friends' Discord names.
+The repository is private on GitHub (`poolfullofmilk/KakeRank`, since 25 November 2026), with the README in LetsClip's form (title, a picture when there is one, Features, Quick start, Important, Technical details, sentence case) and MIT, the same `LICENSE.txt` as LetsControl (`Copyright (c) 2026 poolfullofmilk`), the owner's ask of 27 November 2026 (GPL-3.0 from AFK-Assist until then); the tagline went on 1 December 2026, the repository's description says it. It has no picture yet: a screenshot of the embeds would show the friends' Discord names.
 
 ## Every Round, Start To Release
 
